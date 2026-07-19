@@ -1,0 +1,33 @@
+{
+  "name": "fincept-terminal",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "lint": "eslint . --ext .vue,.ts"
+  },
+  "dependencies": {
+    "vue": "^3.5",
+    "vue-router": "^4.5",
+    "pinia": "^2.3",
+    "@tauri-apps/api": "^2.0",
+    "@tauri-apps/plugin-shell": "^2.0",
+    "@tauri-apps/plugin-dialog": "^2.0",
+    "@tauri-apps/plugin-fs": "^2.0",
+    "@vueuse/core": "^11.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0",
+    "typescript": "^5.7",
+    "vue-tsc": "^2.2",
+    "vite": "^6.0",
+    "@vitejs/plugin-vue": "^5.2",
+    "eslint": "^9.0",
+    "@antfu/eslint-config": "^3.0",
+    "prettier": "^3.4",
+    "unocss": "^0.65"
+  }
+}
