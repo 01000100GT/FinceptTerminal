@@ -5,7 +5,7 @@ const router = createRouter({
   routes: [
     {
       path: '/',
-      redirect: '/login',
+      redirect: '/dashboard',
     },
     {
       path: '/login',
@@ -13,9 +13,24 @@ const router = createRouter({
       component: () => import('@/screens/LoginScreen.vue'),
     },
     {
+      path: '/dashboard',
+      name: 'dashboard',
+      component: () => import('@/screens/DashboardScreen.vue'),
+    },
+    {
       path: '/markets',
       name: 'markets',
       component: () => import('@/screens/MarketsScreen.vue'),
+    },
+    {
+      path: '/news',
+      name: 'news',
+      component: () => import('@/screens/NewsScreen.vue'),
+    },
+    {
+      path: '/portfolio',
+      name: 'portfolio',
+      component: () => import('@/screens/PortfolioScreen.vue'),
     },
   ],
 })

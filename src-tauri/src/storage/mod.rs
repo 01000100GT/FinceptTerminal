@@ -35,6 +35,14 @@ impl StorageManager {
             let conn = primary.conn.lock().map_err(|e| {
                 StorageError::Migration(format!("Failed to lock database: {}", e))
             })?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_count INTEGER DEFAULT 0,
+                    error_count INTEGER DEFAULT 0,
+                    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );",
+            )?;
             run_migrations(&conn)?;
         }
 

@@ -16,7 +16,9 @@
     "@tauri-apps/plugin-shell": "^2.0",
     "@vueuse/core": "^11.0",
     "echarts": "^6.1.0",
+    "golden-layout": "^2.6.0",
     "pinia": "^2.3",
+    "splitpanes": "^4.1.2",
     "vue": "^3.5",
     "vue-echarts": "^8.0.1",
     "vue-router": "^4.5"

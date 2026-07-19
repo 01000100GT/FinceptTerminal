@@ -6,6 +6,8 @@ mod python_runner;
 mod services;
 mod storage;
 mod auth;
+mod mcp;
+mod trading;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -68,6 +70,11 @@ pub fn run() {
             commands::auth_commands::login,
             commands::auth_commands::logout,
             commands::auth_commands::get_session,
+            commands::trading_commands::get_positions,
+            commands::trading_commands::place_order,
+            commands::trading_commands::get_orderbook,
+            commands::mcp_commands::mcp_call,
+            commands::mcp_commands::mcp_call_with_args,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fincept Terminal");
