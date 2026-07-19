@@ -19,7 +19,11 @@ onMounted(async () => {
   <div class="app-shell">
     <NavBar v-if="auth.loggedIn" />
     <main class="app-content">
-      <router-view />
+      <router-view v-slot="{ Component }">
+        <Transition name="fade" mode="out-in">
+          <component :is="Component" />
+        </Transition>
+      </router-view>
     </main>
   </div>
 </template>

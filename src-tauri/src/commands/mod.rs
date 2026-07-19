@@ -1,6 +1,8 @@
 pub mod auth_commands;
 pub mod market_commands;
 pub mod mcp_commands;
+pub mod news_commands;
+pub mod portfolio_commands;
 pub mod trading_commands;
 
 #[tauri::command]

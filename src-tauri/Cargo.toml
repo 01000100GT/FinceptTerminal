@@ -27,3 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["codec"] }
+lazy_static = "1.4"
+quick-xml = "0.36"
+regex-lite = "0.1"

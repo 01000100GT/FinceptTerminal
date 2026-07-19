@@ -1,29 +1,35 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, computed, onMounted } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 
 interface Holding {
   symbol: string
-  name: string
-  shares: number
-  avg_cost: number
+  quantity: number
+  avg_buy_price: number
   current_price: number
-  total_value: number
-  pnl: number
-  pnl_percent: number
+  market_value: number
+  cost_basis: number
+  unrealized_pnl: number
+  unrealized_pnl_percent: number
+  weight: number
 }
 
-const holdings = ref<Holding[]>([
-  { symbol: 'AAPL', name: 'Apple Inc.', shares: 100, avg_cost: 180.50, current_price: 210.30, total_value: 21030, pnl: 2980, pnl_percent: 16.5 },
-  { symbol: 'TSLA', name: 'Tesla Inc.', shares: 50, avg_cost: 250.00, current_price: 265.80, total_value: 13290, pnl: 790, pnl_percent: 6.3 },
-  { symbol: 'NVDA', name: 'NVIDIA Corp.', shares: 75, avg_cost: 95.20, current_price: 125.40, total_value: 9405, pnl: 2265, pnl_percent: 31.7 },
-  { symbol: 'MSFT', name: 'Microsoft Corp.', shares: 60, avg_cost: 380.00, current_price: 405.50, total_value: 24330, pnl: 1530, pnl_percent: 6.7 },
-])
+const holdings = ref<Holding[]>([])
 
-const totalValue = computed(() => holdings.value.reduce((s, h) => s + h.total_value, 0))
-const totalPnl = computed(() => holdings.value.reduce((s, h) => s + h.pnl, 0))
+const totalValue = computed(() => holdings.value.reduce((s, h) => s + h.market_value, 0))
+const totalPnl = computed(() => holdings.value.reduce((s, h) => s + h.unrealized_pnl, 0))
 const totalPnlPercent = computed(() => holdings.value.length ? (totalPnl.value / (totalValue.value - totalPnl.value) * 100) : 0)
 
-import { computed } from 'vue'
+onMounted(async () => {
+  try {
+    const portfolios = await invoke<Array<{ holdings: Holding[]; total_market_value: number; total_cost_basis: number; total_unrealized_pnl: number; total_unrealized_pnl_percent: number }>>('get_portfolios')
+    if (portfolios.length > 0) {
+      holdings.value = portfolios[0].holdings
+    }
+  } catch {
+    holdings.value = []
+  }
+})
 </script>
 
 <template>
@@ -62,13 +68,13 @@ import { computed } from 'vue'
       <tbody>
         <tr v-for="h in holdings" :key="h.symbol">
           <td class="sym">{{ h.symbol }}</td>
-          <td class="name">{{ h.name }}</td>
-          <td>{{ h.shares }}</td>
-          <td>${{ h.avg_cost.toFixed(2) }}</td>
+          <td class="name">{{ h.symbol }}</td>
+          <td>{{ h.quantity }}</td>
+          <td>${{ h.avg_buy_price.toFixed(2) }}</td>
           <td>${{ h.current_price.toFixed(2) }}</td>
-          <td>${{ h.total_value.toLocaleString() }}</td>
-          <td :class="h.pnl >= 0 ? 'up' : 'down'">${{ h.pnl >= 0 ? '+' : '' }}{{ h.pnl.toLocaleString() }}</td>
-          <td :class="h.pnl_percent >= 0 ? 'up' : 'down'">{{ h.pnl_percent >= 0 ? '+' : '' }}{{ h.pnl_percent.toFixed(1) }}%</td>
+          <td>${{ h.market_value.toLocaleString() }}</td>
+          <td :class="h.unrealized_pnl >= 0 ? 'up' : 'down'">${{ h.unrealized_pnl >= 0 ? '+' : '' }}{{ h.unrealized_pnl.toLocaleString() }}</td>
+          <td :class="h.unrealized_pnl_percent >= 0 ? 'up' : 'down'">{{ h.unrealized_pnl_percent >= 0 ? '+' : '' }}{{ h.unrealized_pnl_percent.toFixed(1) }}%</td>
         </tr>
       </tbody>
     </table>

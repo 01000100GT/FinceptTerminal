@@ -2,7 +2,6 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useDataHub } from '@/composables/useDataHub'
-import StockChart from '@/components/charts/StockChart.vue'
 
 interface Quote {
   symbol: string
@@ -15,22 +14,18 @@ interface Quote {
   open: number
 }
 
-interface Candle {
-  timestamp: number
-  open: number
-  high: number
-  low: number
-  close: number
-  volume: number
+interface SymbolInfo {
+  symbol: string
+  name: string
+  market: string
 }
 
 const searchQuery = ref('')
-const searchResults = ref<Quote[]>([])
-const selectedSymbol = ref('AAPL')
-const candleData = ref<Candle[]>([])
-const autoRefresh = ref(true)
+const searchResults = ref<SymbolInfo[]>([])
+const quotes = ref<Quote[]>([])
+const selectedSymbol = ref('^GSPC')
 const loading = ref(false)
-const chartQuote = useDataHub<Quote>(`market:quote:${selectedSymbol.value}`)
+const selectedQuote = useDataHub<Quote>(selectedSymbol)
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
@@ -38,61 +33,53 @@ async function search() {
   if (!searchQuery.value.trim()) return
   loading.value = true
   try {
-    const symbols = await invoke<string[]>('search_symbols', { query: searchQuery.value })
-    if (symbols.length > 0) {
-      selectedSymbol.value = symbols[0]
-      await Promise.all([fetchQuotes(), fetchCandles()])
+    const results = await invoke<SymbolInfo[]>('search_symbols_info', { query: searchQuery.value })
+    searchResults.value = results
+
+    if (results.length > 0) {
+      selectedSymbol.value = results[0].symbol
+      const symbols = results.map(r => r.symbol)
+      const q = await invoke<Quote[]>('get_quotes', { symbols })
+      quotes.value = q
     }
   } finally {
     loading.value = false
   }
 }
 
-async function fetchQuotes() {
+function selectSymbol(sym: string) {
+  selectedSymbol.value = sym
+  const q = quotes.value.find(q => q.symbol === sym)
+  if (q) {
+    selectedSymbol.value = q.symbol
+  }
+}
+
+async function refreshQuotes() {
+  if (searchResults.value.length === 0) return
+  const symbols = searchResults.value.map(r => r.symbol)
   try {
-    await invoke('get_quotes', { symbols: [selectedSymbol.value] })
-  } catch (e) {
-    console.error('Failed to fetch quotes:', e)
+    const q = await invoke<Quote[]>('get_quotes', { symbols })
+    quotes.value = q
+  } catch {}
+}
+
+function marketBadge(market: string): string {
+  const map: Record<string, string> = {
+    'US': 'US', 'CN-SH': 'SH', 'CN-SZ': 'SZ', 'HK': 'HK',
+    'JP': 'JP', 'UK': 'UK', 'DE': 'DE', 'FR': 'FR',
+    'IN': 'IN', 'CRYPTO': '₿', 'FX': 'FX', 'COM': '⚡',
   }
+  return map[market] || market
 }
 
-async function fetchCandles() {
-  candleData.value = generateMockCandles(selectedSymbol.value)
-}
+onMounted(async () => {
+  // Load default market data
+  const symbols = ['^GSPC', '^IXIC', '^DJI', '^VIX']
+  quotes.value = await invoke<Quote[]>('get_quotes', { symbols })
+  searchResults.value = symbols.map(s => ({ symbol: s, name: '', market: 'US' }))
 
-function generateMockCandles(symbol: string): Candle[] {
-  const now = Math.floor(Date.now() / 1000)
-  const day = 86400
-  let price = symbol === 'AAPL' ? 210 : symbol === 'TSLA' ? 260 : symbol === 'NVDA' ? 125 : 100
-  const candles: Candle[] = []
-
-  for (let i = 90; i >= 0; i--) {
-    const change = (Math.random() - 0.48) * price * 0.04
-    const open = price
-    const close = price + change
-    const high = Math.max(open, close) + Math.random() * Math.abs(change) * 0.5
-    const low = Math.min(open, close) - Math.random() * Math.abs(change) * 0.5
-    candles.push({
-      timestamp: now - i * day,
-      open: Math.round(open * 100) / 100,
-      high: Math.round(high * 100) / 100,
-      low: Math.round(low * 100) / 100,
-      close: Math.round(close * 100) / 100,
-      volume: Math.round(Math.random() * 50_000_000 + 10_000_000),
-    })
-    price = close
-  }
-  return candles
-}
-
-onMounted(() => {
-  fetchQuotes()
-  fetchCandles()
-  refreshTimer = setInterval(() => {
-    if (autoRefresh.value) {
-      fetchQuotes()
-    }
-  }, 5000)
+  refreshTimer = setInterval(refreshQuotes, 30000)
 })
 
 onUnmounted(() => {
@@ -105,175 +92,115 @@ onUnmounted(() => {
     <div class="header-bar">
       <input
         v-model="searchQuery"
-        placeholder="Search symbol (e.g. AAPL, TSLA, NVDA)..."
+        placeholder="Search: AAPL, 600036, 0700.HK, ^GSPC..."
         class="search-input"
         @keyup.enter="search"
       />
       <button class="btn-primary" :disabled="loading" @click="search">
         {{ loading ? 'Searching...' : 'Search' }}
       </button>
-      <label class="auto-label">
-        <input v-model="autoRefresh" type="checkbox" />
-        Auto-refresh
-      </label>
     </div>
 
     <div class="main-content">
-      <div class="chart-section">
-        <div class="symbol-header">
-          <h2>{{ selectedSymbol }}</h2>
-          <span v-if="chartQuote" :class="(chartQuote as Quote).change >= 0 ? 'up' : 'down'">
-            ${{ (chartQuote as Quote).price?.toFixed(2) }}
-            <span class="change">({{ (chartQuote as Quote).change >= 0 ? '+' : '' }}{{ (chartQuote as Quote).change?.toFixed(2) }})</span>
-          </span>
-        </div>
-        <StockChart :data="candleData" :symbol="selectedSymbol" />
-      </div>
-
       <div class="quotes-section">
-        <h3>Quotes</h3>
+        <div class="section-title">
+          <h3>Quotes</h3>
+          <span class="count">{{ quotes.length }} symbols</span>
+        </div>
         <table class="quotes-table">
           <thead>
             <tr>
               <th>Symbol</th>
+              <th>Market</th>
               <th>Price</th>
-              <th>Change</th>
-              <th>Change%</th>
-              <th>Volume</th>
+              <th>Chg</th>
+              <th>Chg%</th>
+              <th>Vol</th>
               <th>High</th>
               <th>Low</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="q in searchResults" :key="q.symbol">
+            <tr
+              v-for="q in quotes"
+              :key="q.symbol"
+              :class="['quote-row', { active: q.symbol === selectedSymbol }]"
+              @click="selectSymbol(q.symbol)"
+            >
               <td class="sym">{{ q.symbol }}</td>
-              <td>${{ q.price.toFixed(2) }}</td>
-              <td :class="q.change >= 0 ? 'up' : 'down'">{{ q.change >= 0 ? '+' : '' }}{{ q.change.toFixed(2) }}</td>
-              <td :class="q.change_percent >= 0 ? 'up' : 'down'">{{ q.change_percent >= 0 ? '+' : '' }}{{ q.change_percent.toFixed(2) }}%</td>
-              <td>{{ (q.volume / 1_000_000).toFixed(1) }}M</td>
-              <td>${{ q.high.toFixed(2) }}</td>
-              <td>${{ q.low.toFixed(2) }}</td>
+              <td>
+                <span class="badge">{{ marketBadge(searchResults.find(s => s.symbol === q.symbol)?.market || '') }}</span>
+              </td>
+              <td class="price">${{ q.price?.toFixed(2) }}</td>
+              <td :class="q.change >= 0 ? 'up' : 'down'">{{ q.change >= 0 ? '+' : '' }}{{ q.change?.toFixed(2) }}</td>
+              <td :class="q.change_percent >= 0 ? 'up' : 'down'">{{ q.change_percent >= 0 ? '+' : '' }}{{ q.change_percent?.toFixed(2) }}%</td>
+              <td class="vol">{{ (q.volume / 1_000_000).toFixed(1) }}M</td>
+              <td>${{ q.high?.toFixed(2) }}</td>
+              <td>${{ q.low?.toFixed(2) }}</td>
             </tr>
-            <tr v-if="searchResults.length === 0">
-              <td colspan="7" class="empty-row">Search for symbols to see quotes</td>
+            <tr v-if="quotes.length === 0 && !loading">
+              <td colspan="8" class="empty-row">
+                Search for symbols (e.g. AAPL, 600036.SS, 0700.HK, BTC-USD)
+              </td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div class="detail-section">
+        <div v-if="selectedQuote" class="detail-card">
+          <h2>{{ selectedSymbol }}</h2>
+          <div class="big-price" :class="(selectedQuote as Quote).change >= 0 ? 'up' : 'down'">
+            ${{ (selectedQuote as Quote).price?.toFixed(2) }}
+            <span class="big-change">
+              {{ (selectedQuote as Quote).change >= 0 ? '+' : '' }}{{ (selectedQuote as Quote).change?.toFixed(2) }}
+              ({{ (selectedQuote as Quote).change_percent >= 0 ? '+' : '' }}{{ (selectedQuote as Quote).change_percent?.toFixed(2) }}%)
+            </span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><span>Open</span><span>${{ (selectedQuote as Quote).open?.toFixed(2) }}</span></div>
+            <div class="detail-item"><span>High</span><span>${{ (selectedQuote as Quote).high?.toFixed(2) }}</span></div>
+            <div class="detail-item"><span>Low</span><span>${{ (selectedQuote as Quote).low?.toFixed(2) }}</span></div>
+            <div class="detail-item"><span>Volume</span><span>{{ ((selectedQuote as Quote).volume / 1_000_000).toFixed(1) }}M</span></div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.markets-screen {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  padding: 16px;
-  gap: 16px;
-}
-.header-bar {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-.search-input {
-  flex: 1;
-  max-width: 400px;
-  padding: 8px 12px;
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  background: var(--color-bg-secondary);
-  color: var(--color-text-primary);
-  font-size: 14px;
-}
-.search-input:focus {
-  outline: none;
-  border-color: var(--color-accent);
-}
-.btn-primary {
-  padding: 8px 16px;
-  border: none;
-  border-radius: 6px;
-  background: var(--color-accent);
-  color: #fff;
-  cursor: pointer;
-  font-size: 14px;
-}
-.btn-primary:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-.auto-label {
-  color: var(--color-text-secondary);
-  font-size: 13px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
-}
-.main-content {
-  display: flex;
-  gap: 16px;
-  flex: 1;
-  min-height: 0;
-}
-.chart-section {
-  flex: 2;
-  display: flex;
-  flex-direction: column;
-  background: var(--color-bg-secondary);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  padding: 16px;
-}
-.symbol-header {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-.symbol-header h2 {
-  font-size: 24px;
-  font-weight: 600;
-}
+.markets-screen { display: flex; flex-direction: column; height: 100%; padding: 16px; gap: 16px; }
+.header-bar { display: flex; gap: 8px; align-items: center; }
+.search-input { flex: 1; max-width: 500px; padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-bg-secondary); color: var(--color-text-primary); font-size: 14px; }
+.search-input:focus { outline: none; border-color: var(--color-accent); }
+.btn-primary { padding: 8px 16px; border: none; border-radius: 6px; background: var(--color-accent); color: #fff; cursor: pointer; font-size: 14px; }
+.btn-primary:disabled { opacity: 0.6; }
+.main-content { display: flex; gap: 16px; flex: 1; min-height: 0; }
+.section-title { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+.section-title h3 { font-size: 16px; }
+.count { font-size: 12px; color: var(--color-text-secondary); }
+.quotes-section { flex: 3; display: flex; flex-direction: column; overflow: hidden; }
+.quotes-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.quotes-table th { text-align: left; padding: 8px; border-bottom: 2px solid var(--color-border); color: var(--color-text-secondary); font-weight: 500; position: sticky; top: 0; background: var(--color-bg-primary); }
+.quotes-table td { padding: 8px; border-bottom: 1px solid var(--color-border); }
+.quote-row { cursor: pointer; }
+.quote-row:hover { background: var(--color-bg-tertiary); }
+.quote-row.active { background: var(--color-bg-tertiary); border-left: 2px solid var(--color-accent); }
+.sym { font-weight: 600; font-family: var(--font-mono); }
 .up { color: var(--color-success); }
 .down { color: var(--color-danger); }
-.change { font-size: 14px; }
-.quotes-section {
-  flex: 1;
-  background: var(--color-bg-secondary);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  padding: 16px;
-  overflow-y: auto;
-}
-.quotes-section h3 {
-  margin-bottom: 12px;
-  font-size: 16px;
-}
-.quotes-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.quotes-table th {
-  text-align: left;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--color-border);
-  color: var(--color-text-secondary);
-  font-weight: 500;
-}
-.quotes-table td {
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--color-border);
-}
-.quotes-table .sym {
-  font-weight: 600;
-}
-.empty-row {
-  text-align: center;
-  color: var(--color-text-secondary);
-  padding: 24px !important;
-}
+.price { font-family: var(--font-mono); }
+.vol { color: var(--color-text-secondary); font-family: var(--font-mono); }
+.badge { background: var(--color-bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px; }
+.empty-row { text-align: center; color: var(--color-text-secondary); padding: 40px !important; }
+.detail-section { flex: 1; min-width: 250px; }
+.detail-card { background: var(--color-bg-secondary); border: 1px solid var(--color-border); border-radius: 8px; padding: 20px; }
+.detail-card h2 { font-size: 20px; margin-bottom: 8px; }
+.big-price { font-size: 28px; font-weight: 700; }
+.big-change { font-size: 16px; font-weight: 500; margin-left: 8px; }
+.detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
+.detail-item { display: flex; flex-direction: column; gap: 2px; }
+.detail-item span:first-child { font-size: 11px; color: var(--color-text-secondary); text-transform: uppercase; }
+.detail-item span:last-child { font-size: 15px; font-weight: 500; font-family: var(--font-mono); }
 </style>

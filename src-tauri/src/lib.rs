@@ -12,6 +12,10 @@ mod trading;
 use std::sync::Arc;
 use tauri::Manager;
 
+use services::market_data_service::MarketDataService;
+use services::news_rss_service::NewsRssService;
+use python_runner::daemon::DaemonClient;
+
 pub struct AppState {
     pub datahub: Arc<datahub::DataHub>,
     pub python_runner: Arc<python_runner::PythonRunner>,
@@ -47,13 +51,49 @@ pub fn run() {
                     std::path::PathBuf::from("fincept_cache.db"),
                 )
                 .unwrap_or_else(|e| {
-                    tracing::warn!("Storage init failed (non-fatal in Phase 1): {}", e);
+                    tracing::warn!("Storage init failed (non-fatal): {}", e);
                     storage::StorageManager {
                         primary: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
                         cache: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
                     }
                 }),
             );
+
+            // Initialize news RSS service with timer and TTL
+            let news_policy = datahub::producer::TopicPolicy {
+                ttl_ms: 600_000,  // 10 minutes
+                ..Default::default()
+            };
+            datahub.set_policy("news:general", news_policy);
+
+            let news_service = Arc::new(NewsRssService::new(datahub.clone()));
+            let ns = news_service.clone();
+            tauri::async_runtime::spawn(async move {
+                ns.refresh().await;
+                tracing::info!("News RSS initial fetch complete");
+
+                // Timer refresh every 10 minutes
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+                interval.tick().await; // skip immediate tick
+                loop {
+                    interval.tick().await;
+                    ns.refresh().await;
+                    tracing::info!("News RSS timer refresh complete");
+                }
+            });
+
+            // Initialize yfinance daemon and MarketDataService
+            let daemon = Arc::new(DaemonClient::new(
+                std::path::PathBuf::from("venv-numpy2"),
+            ));
+            let market_service = Arc::new(MarketDataService::new(datahub.clone(), daemon.clone()));
+            let hub = datahub.clone();
+            let ms = market_service.clone();
+            tauri::async_runtime::spawn(async move {
+                ms.setup_policies().await;
+                hub.register_producer("market_data", ms).await;
+                tracing::info!("MarketDataService registered with DataHub");
+            });
 
             app.manage(AppState {
                 datahub: datahub.clone(),
@@ -67,6 +107,8 @@ pub fn run() {
             commands::greet,
             commands::market_commands::get_quotes,
             commands::market_commands::search_symbols,
+            commands::market_commands::search_symbols_info,
+            commands::market_commands::debug_data_pipeline,
             commands::auth_commands::login,
             commands::auth_commands::logout,
             commands::auth_commands::get_session,
@@ -75,6 +117,9 @@ pub fn run() {
             commands::trading_commands::get_orderbook,
             commands::mcp_commands::mcp_call,
             commands::mcp_commands::mcp_call_with_args,
+            commands::portfolio_commands::get_portfolios,
+            commands::portfolio_commands::get_portfolio_summary,
+            commands::news_commands::refresh_news,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fincept Terminal");

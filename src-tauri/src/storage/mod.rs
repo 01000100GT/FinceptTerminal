@@ -1,3 +1,5 @@
+pub mod repositories;
+
 mod database;
 mod migrations;
 mod secure;

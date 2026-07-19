@@ -9,6 +9,16 @@ const props = defineProps<{
 
 const chartRef = ref<HTMLDivElement>()
 let chart: echarts.ECharts | null = null
+let fingerprint = ''
+
+function needsRender(): boolean {
+  const d = props.data
+  if (d.length === 0) return fingerprint !== 'empty'
+  const f = `${d.length}:${d[0].close}:${d[d.length - 1].close}`
+  if (f === fingerprint) return false
+  fingerprint = f
+  return true
+}
 
 function render() {
   if (!chartRef.value) return
@@ -16,7 +26,7 @@ function render() {
     chart = echarts.init(chartRef.value)
   }
 
-  const source = props.data.map(d => [d.timestamp, d.open, d.close, d.low, d.high, d.volume])
+  const source = props.data.map(d => [d.timestamp, d.close, d.open, d.high, d.low, d.volume])
 
   chart.setOption({
     backgroundColor: 'transparent',
@@ -83,10 +93,10 @@ function render() {
   })
 }
 
-watch(() => props.data, render, { deep: true })
+watch(() => props.data, () => { if (needsRender()) render() }, { deep: false })
 
 onMounted(() => {
-  if (props.data.length > 0) render()
+  if (props.data.length > 0 && needsRender()) render()
 })
 
 onUnmounted(() => {
@@ -94,7 +104,7 @@ onUnmounted(() => {
 })
 
 watch(chartRef, () => {
-  if (chartRef.value && props.data.length > 0) {
+  if (chartRef.value && props.data.length > 0 && needsRender()) {
     render()
   }
 })

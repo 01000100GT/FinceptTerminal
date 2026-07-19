@@ -1,22 +1,24 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { useDataHub } from '@/composables/useDataHub'
 import DashboardLayout from '@/components/layout/DashboardLayout.vue'
 import StockChart from '@/components/charts/StockChart.vue'
 
-interface Candle {
-  timestamp: number
-  open: number
-  high: number
-  low: number
-  close: number
-  volume: number
+interface Quote {
+  price: number
+  change: number
+  change_percent: number
 }
 
 const DEFAULT_LAYOUT = [40, 35, 25]
 const STORAGE_KEY = 'fincept_dashboard_layout'
 
 const layoutSizes = ref<number[]>([...getSavedLayout()])
-const candleData = ref<Candle[]>([])
+const spx = useDataHub<Quote>('market:quote:^GSPC')
+const ndx = useDataHub<Quote>('market:quote:^IXIC')
+const dow = useDataHub<Quote>('market:quote:^DJI')
+const vix = useDataHub<Quote>('market:quote:^VIX')
 
 function getSavedLayout(): number[] {
   try {
@@ -32,32 +34,11 @@ function onLayoutChange(sizes: number[]) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(sizes))
 }
 
-function generateMockCandles(): Candle[] {
-  const now = Math.floor(Date.now() / 1000)
-  const day = 86400
-  let price = 210
-  const candles: Candle[] = []
-  for (let i = 60; i >= 0; i--) {
-    const change = (Math.random() - 0.48) * price * 0.03
-    const open = price
-    const close = price + change
-    const high = Math.max(open, close) + Math.random() * Math.abs(change) * 0.5
-    const low = Math.min(open, close) - Math.random() * Math.abs(change) * 0.5
-    candles.push({
-      timestamp: now - i * day,
-      open: Math.round(open * 100) / 100,
-      high: Math.round(high * 100) / 100,
-      low: Math.round(low * 100) / 100,
-      close: Math.round(close * 100) / 100,
-      volume: Math.round(Math.random() * 50_000_000 + 10_000_000),
-    })
-    price = close
-  }
-  return candles
-}
-
-onMounted(() => {
-  candleData.value = generateMockCandles()
+onMounted(async () => {
+  // Trigger market data refresh on load
+  try {
+    await invoke('get_quotes', { symbols: ['^GSPC', '^IXIC', '^DJI', '^VIX'] })
+  } catch {}
 })
 </script>
 
@@ -70,40 +51,50 @@ onMounted(() => {
           <div class="summary-grid">
             <div class="summary-item">
               <span class="label">S&P 500</span>
-              <span class="value up">5,432.10 <small>+0.32%</small></span>
+              <span v-if="spx" :class="['value', (spx as Quote).change >= 0 ? 'up' : 'down']">
+                ${{ (spx as Quote).price?.toFixed(2) }} <small>{{ (spx as Quote).change >= 0 ? '+' : '' }}{{ (spx as Quote).change_percent?.toFixed(2) }}%</small>
+              </span>
+              <span v-else class="value dim">Loading...</span>
             </div>
             <div class="summary-item">
               <span class="label">NASDAQ</span>
-              <span class="value up">17,123.45 <small>+0.51%</small></span>
+              <span v-if="ndx" :class="['value', (ndx as Quote).change >= 0 ? 'up' : 'down']">
+                ${{ (ndx as Quote).price?.toFixed(2) }} <small>{{ (ndx as Quote).change >= 0 ? '+' : '' }}{{ (ndx as Quote).change_percent?.toFixed(2) }}%</small>
+              </span>
+              <span v-else class="value dim">Loading...</span>
             </div>
             <div class="summary-item">
               <span class="label">DOW</span>
-              <span class="value down">38,765.23 <small>-0.12%</small></span>
+              <span v-if="dow" :class="['value', (dow as Quote).change >= 0 ? 'up' : 'down']">
+                ${{ (dow as Quote).price?.toFixed(2) }} <small>{{ (dow as Quote).change >= 0 ? '+' : '' }}{{ (dow as Quote).change_percent?.toFixed(2) }}%</small>
+              </span>
+              <span v-else class="value dim">Loading...</span>
             </div>
             <div class="summary-item">
               <span class="label">VIX</span>
-              <span class="value down">14.32 <small>-2.1%</small></span>
+              <span v-if="vix" :class="['value', (vix as Quote).change >= 0 ? 'up' : 'down']">
+                ${{ (vix as Quote).price?.toFixed(2) }} <small>{{ (vix as Quote).change >= 0 ? '+' : '' }}{{ (vix as Quote).change_percent?.toFixed(2) }}%</small>
+              </span>
+              <span v-else class="value dim">Loading...</span>
             </div>
           </div>
         </div>
       </template>
       <template #pane-1>
         <div class="widget chart-widget">
-          <h3 class="widget-title">AAPL 60D</h3>
-          <StockChart :data="candleData" symbol="AAPL" />
+          <h3 class="widget-title">S&P 500</h3>
+          <StockChart :data="[]" symbol="^GSPC" />
         </div>
       </template>
       <template #pane-2>
         <div class="widget watchlist-widget">
-          <h3 class="widget-title">Watchlist</h3>
+          <h3 class="widget-title">Top Indices</h3>
           <div class="watchlist-items">
-            <div v-for="item in ['AAPL', 'TSLA', 'NVDA', 'MSFT', 'GOOGL']" :key="item" class="watch-item">
-              <span class="sym">{{ item }}</span>
-              <span class="price">${{ (Math.random() * 500 + 50).toFixed(2) }}</span>
-              <span :class="['chg', Math.random() > 0.5 ? 'up' : 'down']">
-                {{ (Math.random() > 0.5 ? '+' : '') + (Math.random() * 5).toFixed(2) + '%' }}
-              </span>
-            </div>
+            <div class="watch-item"><span class="sym">^GSPC</span><span class="price">S&P 500</span></div>
+            <div class="watch-item"><span class="sym">^IXIC</span><span class="price">NASDAQ</span></div>
+            <div class="watch-item"><span class="sym">^DJI</span><span class="price">DOW</span></div>
+            <div class="watch-item"><span class="sym">^VIX</span><span class="price">VIX</span></div>
+            <div class="watch-item"><span class="sym">^RUT</span><span class="price">Russell 2000</span></div>
           </div>
         </div>
       </template>
@@ -112,69 +103,18 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.dashboard {
-  height: 100%;
-  padding: 0;
-}
-.widget {
-  height: 100%;
-  padding: 12px;
-  overflow-y: auto;
-}
-.widget-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-bottom: 12px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--color-border);
-}
-.summary-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-.summary-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.summary-item .label {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-}
-.summary-item .value {
-  font-size: 16px;
-  font-weight: 600;
-}
+.dashboard { height: 100%; padding: 0; }
+.widget { height: 100%; padding: 12px; overflow-y: auto; }
+.widget-title { font-size: 13px; font-weight: 600; color: var(--color-text-secondary); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border); }
+.summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.summary-item { display: flex; flex-direction: column; gap: 4px; }
+.summary-item .label { font-size: 12px; color: var(--color-text-secondary); }
+.summary-item .value { font-size: 16px; font-weight: 600; }
 .up { color: var(--color-success); }
 .down { color: var(--color-danger); }
-.watchlist-items {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.watch-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px;
-  border-radius: 4px;
-  background: var(--color-bg-tertiary);
-}
-.watch-item .sym {
-  font-weight: 600;
-  width: 60px;
-}
-.watch-item .price {
-  flex: 1;
-  text-align: right;
-}
-.watch-item .chg {
-  width: 70px;
-  text-align: right;
-  font-size: 13px;
-}
+.dim { color: var(--color-text-secondary); }
+.watchlist-items { display: flex; flex-direction: column; gap: 8px; }
+.watch-item { display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 4px; background: var(--color-bg-tertiary); }
+.watch-item .sym { font-weight: 600; width: 70px; }
+.watch-item .price { flex: 1; text-align: right; color: var(--color-text-secondary); font-size: 13px; }
 </style>
