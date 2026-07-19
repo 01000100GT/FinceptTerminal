@@ -5,6 +5,7 @@ mod datahub;
 mod python_runner;
 mod services;
 mod storage;
+mod auth;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -33,23 +34,40 @@ pub fn run() {
             let python_runner = Arc::new(python_runner::PythonRunner::new(
                 std::path::PathBuf::from("venv-numpy1"),
                 std::path::PathBuf::from("venv-numpy2"),
-                Vec::new(),
+                vec![
+                    ("ALPHA_VANTAGE_KEY".into(), "demo".into()),
+                    ("POLYGON_KEY".into(), "demo".into()),
+                ],
             ));
-            let storage = Arc::new(storage::StorageManager::new(
-                std::path::PathBuf::from("fincept.db"),
-                std::path::PathBuf::from("fincept_cache.db"),
-            )?);
+            let storage = Arc::new(
+                storage::StorageManager::new(
+                    std::path::PathBuf::from("fincept.db"),
+                    std::path::PathBuf::from("fincept_cache.db"),
+                )
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Storage init failed (non-fatal in Phase 1): {}", e);
+                    storage::StorageManager {
+                        primary: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
+                        cache: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
+                    }
+                }),
+            );
 
             app.manage(AppState {
-                datahub,
-                python_runner,
-                storage,
+                datahub: datahub.clone(),
+                python_runner: python_runner.clone(),
+                storage: storage.clone(),
             });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::greet,
+            commands::market_commands::get_quotes,
+            commands::market_commands::search_symbols,
+            commands::auth_commands::login,
+            commands::auth_commands::logout,
+            commands::auth_commands::get_session,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fincept Terminal");
