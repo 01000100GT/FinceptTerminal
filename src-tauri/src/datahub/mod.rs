@@ -121,7 +121,7 @@ impl DataHub {
     }
 
     fn start_scheduler(&self, inner: Arc<Inner>) {
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
