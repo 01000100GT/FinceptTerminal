@@ -484,8 +484,8 @@ mod tests {
 
         let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
-        assert_eq!(applied.len(), 47);
-        assert_eq!(current_version(&primary, "schema_version").unwrap(), 47);
+        assert_eq!(applied.len(), 48);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 48);
         assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
         for table in [
             "settings", "watchlists", "financial_notes", "llm_configs", "mcp_servers",
@@ -556,7 +556,7 @@ mod tests {
         let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
         assert!(applied.is_empty());
-        assert_eq!(current_version(&primary, "schema_version").unwrap(), 47);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 48);
         assert_eq!(
             primary
                 .query_row("SELECT freeze_qty FROM qty_freeze WHERE symbol = 'NIFTY' AND exchange = 'NFO'", [], |row| row.get::<_, i64>(0))

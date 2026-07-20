@@ -37,6 +37,7 @@ pub fn units(migrations_dir: &Path) -> Vec<MigrationUnit> {
         unit(45, "scan_watch_universe", MigrationTarget::Primary, v045),
         unit(46, "fno_algo", MigrationTarget::Primary, v046),
         unit(47, "algo_multileg_trades", MigrationTarget::Primary, v047),
+        unit(48, "instruments_exchange_unique", MigrationTarget::Primary, v048),
     ]
     .into_iter()
     .map(|mut migration| {
@@ -490,4 +491,71 @@ fn v046(conn: &Connection) -> Result<(), StorageError> {
 fn v047(conn: &Connection) -> Result<(), StorageError> {
     add_column_if_missing(conn, "algo_trades", "leg_symbol", "TEXT NOT NULL DEFAULT ''")?;
     add_column_if_missing(conn, "algo_trades", "leg_index", "INTEGER NOT NULL DEFAULT -1")
+}
+
+/// v048: Fix Dhan securityId collision by widening instruments UNIQUE key.
+///
+/// Dhan reuses numeric securityId across exchange segments (e.g., 2885 is RELIANCE
+/// on NSE_EQ and an expired EURINR option on CDS). The old UNIQUE(instrument_token,
+/// broker_id) constraint caused INSERT OR IGNORE to drop colliding equities, breaking
+/// quotes/charts/orderbook resolution.
+///
+/// Widen the uniqueness key to UNIQUE(instrument_token, exchange, broker_id). SQLite
+/// cannot ALTER a UNIQUE constraint, so we rebuild the table:
+/// 1. Rename instruments → instruments_old_v048
+/// 2. CREATE new instruments table with widened UNIQUE constraint
+/// 3. Copy all rows EXCEPT Dhan (broker_id <> 'dhan') — force Dhan re-download
+/// 4. DROP instruments_old_v048
+/// 5. Recreate 5 indices
+fn v048(conn: &Connection) -> Result<(), StorageError> {
+    // 1. Rename existing table
+    conn.execute_batch("ALTER TABLE instruments RENAME TO instruments_old_v048")?;
+
+    // 2. Create new table with widened UNIQUE(instrument_token, exchange, broker_id)
+    conn.execute_batch(
+        "CREATE TABLE instruments (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            instrument_token INTEGER NOT NULL,
+            exchange_token   INTEGER NOT NULL DEFAULT 0,
+            symbol           TEXT    NOT NULL,
+            brsymbol         TEXT    NOT NULL,
+            name             TEXT    NOT NULL DEFAULT '',
+            exchange         TEXT    NOT NULL,
+            brexchange       TEXT    NOT NULL DEFAULT '',
+            expiry           TEXT    NOT NULL DEFAULT '',
+            strike           REAL    NOT NULL DEFAULT 0,
+            lot_size         INTEGER NOT NULL DEFAULT 1,
+            instrument_type  TEXT    NOT NULL DEFAULT 'EQ',
+            tick_size        REAL    NOT NULL DEFAULT 0.05,
+            broker_id        TEXT    NOT NULL,
+            updated_at       TEXT    DEFAULT (datetime('now')),
+            broker_token     TEXT    NOT NULL DEFAULT '',
+            UNIQUE(instrument_token, exchange, broker_id)
+        )",
+    )?;
+
+    // 3. Copy non-Dhan rows (Dhan will re-download fresh master under new key)
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO instruments
+            (instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange,
+             expiry, strike, lot_size, instrument_type, tick_size, broker_id, updated_at, broker_token)
+         SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange,
+             expiry, strike, lot_size, instrument_type, tick_size, broker_id, updated_at, broker_token
+         FROM instruments_old_v048
+         WHERE broker_id <> 'dhan'",
+    )?;
+
+    // 4. Drop old table
+    conn.execute_batch("DROP TABLE instruments_old_v048")?;
+
+    // 5. Recreate indices (vanished with old table)
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_inst_symbol   ON instruments(symbol, exchange, broker_id);
+         CREATE INDEX IF NOT EXISTS idx_inst_token    ON instruments(instrument_token, broker_id);
+         CREATE INDEX IF NOT EXISTS idx_inst_brsymbol ON instruments(brsymbol, brexchange, broker_id);
+         CREATE INDEX IF NOT EXISTS idx_inst_exchange ON instruments(exchange, broker_id, instrument_type);
+         CREATE INDEX IF NOT EXISTS idx_inst_name     ON instruments(name, broker_id);",
+    )?;
+
+    Ok(())
 }
