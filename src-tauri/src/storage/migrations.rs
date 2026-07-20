@@ -484,16 +484,85 @@ mod tests {
 
         let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
-        assert_eq!(applied.len(), 23);
-        assert_eq!(current_version(&primary, "schema_version").unwrap(), 23);
+        assert_eq!(applied.len(), 47);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 47);
         assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
         for table in [
             "settings", "watchlists", "financial_notes", "llm_configs", "mcp_servers",
             "dashboard_layouts", "portfolios", "news_baselines", "workflows", "instruments",
+            "aa_competitions", "oi_snapshots", "strategies", "fii_dii_daily", "iv_history_daily",
+            "secure_credentials", "rss_feeds", "pending_orders", "market_data", "historify_watchlist",
+            "saved_strategies", "qty_freeze", "news_analysis",
+            "sync_outbox", "sync_map", "notebooks", "scan_watches", "scan_watch_events",
+            "feed_subscriptions", "feed_items",
         ] {
             assert!(database_object_exists(&primary, table).unwrap(), "missing {}", table);
         }
         assert!(database_object_exists(&cache, "screen_state").unwrap());
+    }
+
+    #[test]
+    fn applies_qt_v036_v047_fields_and_is_idempotent() {
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+        ensure_migration_version_tables(&primary, &cache).unwrap();
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+
+        run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
+        let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
+
+        assert!(applied.is_empty());
+        for (table, column) in [
+            ("instruments", "broker_token"),
+            ("algo_deployments", "entry_side"),
+            ("algo_metrics", "current_price"),
+            ("algo_metrics", "entry_side"),
+            ("pt_positions", "product"),
+            ("pt_positions", "held_margin"),
+            ("feed_subscriptions", "persist"),
+            ("scan_watches", "universe"),
+            ("algo_strategies", "instrument_type"),
+            ("algo_strategies", "legs_json"),
+            ("algo_deployments", "instrument_type"),
+            ("algo_deployments", "underlying"),
+            ("algo_deployments", "resolved_expiry"),
+            ("algo_deployments", "resolved_legs_json"),
+            ("algo_trades", "leg_symbol"),
+            ("algo_trades", "leg_index"),
+        ] {
+            let exists: bool = primary
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{}') WHERE name = '{}')",
+                        table, column
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing {}.{}", table, column);
+        }
+    }
+
+
+    #[test]
+    fn completes_v024_v035_and_is_idempotent() {
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+        ensure_migration_version_tables(&primary, &cache).unwrap();
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+
+        run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
+        let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
+
+        assert!(applied.is_empty());
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 47);
+        assert_eq!(
+            primary
+                .query_row("SELECT freeze_qty FROM qty_freeze WHERE symbol = 'NIFTY' AND exchange = 'NFO'", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1800
+        );
     }
 
     #[test]
