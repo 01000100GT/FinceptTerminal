@@ -67,12 +67,77 @@ pub fn run_migrations(conn: &mut Connection, migrations_dir: &Path) -> Result<Ve
     Ok(applied)
 }
 
-pub fn default_migrations_dir() -> Result<PathBuf, StorageError> {
-    ["src-tauri/migrations", "../src-tauri/migrations", "migrations"]
+pub fn guard_legacy_database(conn: &Connection, database_path: &Path) -> Result<(), StorageError> {
+    let version: Option<i64> = conn.query_row(
+        "SELECT MAX(version) FROM schema_version",
+        [],
+        |row| row.get(0),
+    )?;
+    if version != Some(1) {
+        return Ok(());
+    }
+
+    let error_count: i64 = conn.query_row(
+        "SELECT COALESCE(error_count, 0) FROM schema_version WHERE version = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let missing_required = ["settings", "credentials", "watchlists", "watchlist_stocks"]
         .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_dir())
-        .ok_or_else(|| StorageError::Migration("No migrations directory found".into()))
+        .any(|name| !database_object_exists(conn, name).unwrap_or(false));
+
+    if error_count == 0 && !missing_required {
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let backup_path = create_database_backup(database_path)?;
+    Err(StorageError::Migration(format!(
+        "Database requires recovery: legacy migration version 1 is incomplete ({}); backup: {}",
+        if error_count > 0 { "recorded statement errors" } else { "required schema objects are missing" },
+        backup_path.display()
+    )))
+}
+
+fn database_object_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+fn create_database_backup(database_path: &Path) -> Result<PathBuf, StorageError> {
+    if !database_path.exists() {
+        return Err(StorageError::Migration(format!(
+            "Cannot back up missing database {}",
+            database_path.display()
+        )));
+    }
+    let file_name = database_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("fincept.db");
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| StorageError::Migration(format!("Failed to create backup timestamp: {}", e)))?
+        .as_secs();
+    let backup_path = database_path.with_file_name(format!("{}.{}.recovery-backup", file_name, timestamp));
+    std::fs::copy(database_path, &backup_path).map_err(|e| {
+        StorageError::Migration(format!(
+            "Failed to create database backup {}: {}",
+            backup_path.display(), e
+        ))
+    })?;
+    Ok(backup_path)
+}
+
+pub fn default_migrations_dir() -> Result<PathBuf, StorageError> {
+    let source_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    if source_dir.is_dir() {
+        return Ok(source_dir);
+    }
+    Err(StorageError::Migration("No migrations directory found".into()))
 }
 
 fn load_migration_files(migrations_dir: &Path) -> Result<Vec<(i64, PathBuf)>, StorageError> {
@@ -179,6 +244,30 @@ mod tests {
         schema_version(&mut conn);
 
         assert!(run_migrations(&mut conn, &dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detects_incomplete_legacy_database_and_creates_backup() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let database_path = dir.join("fincept.db");
+        let mut conn = Connection::open(&database_path).unwrap();
+        schema_version(&mut conn);
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_count, error_count) VALUES (1, 1, 86)",
+            [],
+        )
+        .unwrap();
+
+        let error = guard_legacy_database(&conn, &database_path).unwrap_err();
+        assert!(error.to_string().contains("requires recovery"));
+        let backup_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("recovery-backup"))
+            .count();
+        assert_eq!(backup_count, 1);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,7 +5,7 @@ mod migrations;
 mod secure;
 
 pub use database::Database;
-pub use migrations::{default_migrations_dir, run_migrations};
+pub use migrations::{default_migrations_dir, guard_legacy_database, run_migrations};
 
 
 use std::path::PathBuf;
@@ -29,7 +29,11 @@ pub struct StorageManager {
 }
 
 impl StorageManager {
-    pub fn new(primary_path: PathBuf, cache_path: PathBuf) -> Result<Self, StorageError> {
+    pub fn new(
+        primary_path: PathBuf,
+        cache_path: PathBuf,
+        migrations_dir: PathBuf,
+    ) -> Result<Self, StorageError> {
         let primary = Database::open(&primary_path)?;
         let cache = Database::open(&cache_path)?;
 
@@ -45,7 +49,7 @@ impl StorageManager {
                     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );",
             )?;
-            let migrations_dir = default_migrations_dir()?;
+            guard_legacy_database(&conn, &primary_path)?;
             run_migrations(&mut conn, &migrations_dir)?;
         }
 
