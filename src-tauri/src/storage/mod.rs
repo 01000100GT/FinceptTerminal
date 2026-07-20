@@ -2,6 +2,7 @@ pub mod repositories;
 
 mod database;
 mod migrations;
+mod migration_steps;
 mod secure;
 
 pub use database::Database;

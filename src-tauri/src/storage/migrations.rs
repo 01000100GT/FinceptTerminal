@@ -4,6 +4,7 @@ use rusqlite::{Connection, Transaction};
 use tracing::info;
 
 use super::StorageError;
+use super::migration_steps;
 
 pub type MigrationStep = fn(&Connection) -> Result<(), StorageError>;
 
@@ -32,7 +33,7 @@ pub struct MigrationUnit {
 
 pub fn run_migrations(conn: &mut Connection, migrations_dir: &Path) -> Result<Vec<String>, StorageError> {
     let current_version = current_version(conn, "schema_version")?;
-    let migration_units = load_migration_units(migrations_dir)?;
+    let migration_units = load_sql_migration_units(migrations_dir)?;
     let mut applied = Vec::new();
     let mut previous_version = 0;
 
@@ -99,10 +100,9 @@ fn run_migration_units(
         }
 
         match unit.target {
-            MigrationTarget::Primary => {
-                apply_primary_unit(primary, &unit)?;
-            }
-            MigrationTarget::Cache | MigrationTarget::Coordinated => {
+            MigrationTarget::Primary => apply_primary_unit(primary, &unit)?,
+            MigrationTarget::Cache => apply_cache_unit(cache, &unit)?,
+            MigrationTarget::Coordinated => {
                 apply_cache_unit(cache, &unit)?;
                 apply_primary_record(primary, &unit)?;
             }
@@ -363,8 +363,25 @@ fn load_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, Sto
             source: MigrationSource::Sql(path),
         });
     }
+    files.extend(migration_steps::units(migrations_dir));
+    let mut versions = std::collections::HashSet::new();
+    for unit in &files {
+        if !versions.insert(unit.version) {
+            return Err(StorageError::Migration(format!(
+                "Duplicate migration version {}",
+                unit.version
+            )));
+        }
+    }
     files.sort_by_key(|unit| unit.version);
     Ok(files)
+}
+
+fn load_sql_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, StorageError> {
+    Ok(load_migration_units(migrations_dir)?
+        .into_iter()
+        .filter(|unit| matches!(unit.source, MigrationSource::Sql(_)))
+        .collect())
 }
 
 fn extract_version(path: &Path) -> Option<i64> {
@@ -460,20 +477,23 @@ mod tests {
 
     #[test]
     fn applies_qt_foundation_migrations_in_order() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        schema_version(&mut conn);
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+        ensure_migration_version_tables(&primary, &cache).unwrap();
         let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
 
-        let applied = run_migrations(&mut conn, &migrations_dir).unwrap();
+        let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
-        assert_eq!(applied.len(), 9);
-        assert_eq!(conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap(), 9);
+        assert_eq!(applied.len(), 23);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 23);
+        assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
         for table in [
             "settings", "watchlists", "financial_notes", "llm_configs", "mcp_servers",
             "dashboard_layouts", "portfolios", "news_baselines", "workflows", "instruments",
         ] {
-            assert!(database_object_exists(&conn, table).unwrap(), "missing {}", table);
+            assert!(database_object_exists(&primary, table).unwrap(), "missing {}", table);
         }
+        assert!(database_object_exists(&cache, "screen_state").unwrap());
     }
 
     #[test]
