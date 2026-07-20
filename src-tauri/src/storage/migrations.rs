@@ -484,17 +484,19 @@ mod tests {
 
         let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
-        assert_eq!(applied.len(), 48);
-        assert_eq!(current_version(&primary, "schema_version").unwrap(), 48);
+        assert_eq!(applied.len(), 50);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 50);
         assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
         for table in [
             "settings", "watchlists", "financial_notes", "llm_configs", "mcp_servers",
             "dashboard_layouts", "portfolios", "news_baselines", "workflows", "instruments",
-            "aa_competitions", "oi_snapshots", "strategies", "fii_dii_daily", "iv_history_daily",
+            "oi_snapshots", "strategies", "fii_dii_daily", "iv_history_daily",
             "secure_credentials", "rss_feeds", "pending_orders", "market_data", "historify_watchlist",
             "saved_strategies", "qty_freeze", "news_analysis",
             "sync_outbox", "sync_map", "notebooks", "scan_watches", "scan_watch_events",
-            "feed_subscriptions", "feed_items",
+            "feed_subscriptions", "feed_items", "order_baskets",
+            "arena_competitions", "arena_agents", "arena_rounds", "arena_decisions",
+            "arena_orders", "arena_positions", "arena_accounts", "arena_equity_snapshots", "arena_events",
         ] {
             assert!(database_object_exists(&primary, table).unwrap(), "missing {}", table);
         }
@@ -556,7 +558,7 @@ mod tests {
         let applied = run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
 
         assert!(applied.is_empty());
-        assert_eq!(current_version(&primary, "schema_version").unwrap(), 48);
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 50);
         assert_eq!(
             primary
                 .query_row("SELECT freeze_qty FROM qty_freeze WHERE symbol = 'NIFTY' AND exchange = 'NFO'", [], |row| row.get::<_, i64>(0))
