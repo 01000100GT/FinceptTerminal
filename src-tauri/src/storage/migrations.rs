@@ -154,7 +154,12 @@ fn load_migration_files(migrations_dir: &Path) -> Result<Vec<(i64, PathBuf)>, St
         let version = extract_version(&path).ok_or_else(|| {
             StorageError::Migration(format!("Cannot extract migration version from {}", path.display()))
         })?;
-        if path.file_stem().and_then(|stem| stem.to_str()) == Some("v001_initial") {
+        let sql = std::fs::read_to_string(&path).map_err(|e| {
+            StorageError::Migration(format!("Failed to read {}: {}", path.display(), e))
+        })?;
+        if path.file_stem().and_then(|stem| stem.to_str()) == Some("v001_initial")
+            && sql.contains("Generated from 32 C++ migration files")
+        {
             return Err(StorageError::Migration(
                 "Corrupted aggregate migration v001_initial.sql is not a runtime migration source".into(),
             ));
@@ -239,12 +244,34 @@ mod tests {
     fn rejects_corrupted_aggregate_source() {
         let dir = temp_dir();
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("v001_initial.sql"), "CREATE TABLE broken (id INTEGER);").unwrap();
+        fs::write(
+            dir.join("v001_initial.sql"),
+            "-- Generated from 32 C++ migration files\nCREATE TABLE broken (id INTEGER);",
+        )
+        .unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         schema_version(&mut conn);
 
         assert!(run_migrations(&mut conn, &dir).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn applies_qt_foundation_migrations_in_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema_version(&mut conn);
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+
+        let applied = run_migrations(&mut conn, &migrations_dir).unwrap();
+
+        assert_eq!(applied.len(), 9);
+        assert_eq!(conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap(), 9);
+        for table in [
+            "settings", "watchlists", "financial_notes", "llm_configs", "mcp_servers",
+            "dashboard_layouts", "portfolios", "news_baselines", "workflows", "instruments",
+        ] {
+            assert!(database_object_exists(&conn, table).unwrap(), "missing {}", table);
+        }
     }
 
     #[test]
