@@ -1,12 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
-use crate::datahub::DataHub;
-use crate::python_runner::PythonRunner;
+use crate::AppState;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct QuoteData {
@@ -47,18 +44,17 @@ lazy_static::lazy_static! {
 #[tauri::command]
 pub async fn get_quotes(
     symbols: Vec<String>,
-    datahub: State<'_, Arc<DataHub>>,
-    python: State<'_, Arc<PythonRunner>>,
+    state: State<'_, AppState>,
 ) -> Result<Vec<QuoteData>, String> {
     info!("get_quotes called with {} symbols: {:?}", symbols.len(), symbols);
-    let hub = datahub.inner().clone();
+    let hub = state.datahub.clone();
     let mut results: Vec<QuoteData> = Vec::new();
 
     // Try Python daemon first
     let script = "fincept-qt/scripts/yfinance_data.py";
     let args: Vec<&str> = symbols.iter().map(|s| s.as_str()).collect();
 
-    let python_result = python.run(script, &args, |json| {
+    let python_result = state.python_runner.run(script, &args, |json| {
         if let Ok(quote) = serde_json::from_value::<QuoteData>(json.clone()) {
             let topic = format!("market:quote:{}", quote.symbol);
             hub.publish(&topic, json.clone());

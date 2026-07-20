@@ -5,7 +5,7 @@ mod migrations;
 mod secure;
 
 pub use database::Database;
-pub use migrations::run_migrations;
+pub use migrations::{default_migrations_dir, run_migrations};
 
 
 use std::path::PathBuf;
@@ -34,7 +34,7 @@ impl StorageManager {
         let cache = Database::open(&cache_path)?;
 
         {
-            let conn = primary.conn.lock().map_err(|e| {
+            let mut conn = primary.conn.lock().map_err(|e| {
                 StorageError::Migration(format!("Failed to lock database: {}", e))
             })?;
             conn.execute_batch(
@@ -45,7 +45,8 @@ impl StorageManager {
                     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );",
             )?;
-            run_migrations(&conn)?;
+            let migrations_dir = default_migrations_dir()?;
+            run_migrations(&mut conn, &migrations_dir)?;
         }
 
         Ok(Self { primary, cache })

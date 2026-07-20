@@ -45,19 +45,11 @@ pub fn run() {
                     ("POLYGON_KEY".into(), "demo".into()),
                 ],
             ));
-            let storage = Arc::new(
-                storage::StorageManager::new(
+            let storage = Arc::new(storage::StorageManager::new(
                     std::path::PathBuf::from("fincept.db"),
                     std::path::PathBuf::from("fincept_cache.db"),
                 )
-                .unwrap_or_else(|e| {
-                    tracing::warn!("Storage init failed (non-fatal): {}", e);
-                    storage::StorageManager {
-                        primary: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
-                        cache: storage::Database::open(&std::path::PathBuf::from(":memory:")).unwrap(),
-                    }
-                }),
-            );
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?);
 
             // Initialize news RSS service with timer and TTL
             let news_policy = datahub::producer::TopicPolicy {
