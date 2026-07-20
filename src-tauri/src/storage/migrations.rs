@@ -1,70 +1,257 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use tracing::info;
 
 use super::StorageError;
 
-pub fn run_migrations(conn: &mut Connection, migrations_dir: &Path) -> Result<Vec<String>, StorageError> {
-    let current_version: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
-        [],
-        |row| row.get(0),
-    )?;
+pub type MigrationStep = fn(&Connection) -> Result<(), StorageError>;
 
-    let migration_files = load_migration_files(migrations_dir)?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationTarget {
+    Primary,
+    Cache,
+    Coordinated,
+}
+
+pub enum MigrationSource {
+    Sql(PathBuf),
+    Rust(MigrationStep),
+    Coordinated {
+        cache: MigrationStep,
+        primary: Option<MigrationStep>,
+    },
+}
+
+pub struct MigrationUnit {
+    pub version: i64,
+    pub name: String,
+    pub target: MigrationTarget,
+    pub source: MigrationSource,
+}
+
+pub fn run_migrations(conn: &mut Connection, migrations_dir: &Path) -> Result<Vec<String>, StorageError> {
+    let current_version = current_version(conn, "schema_version")?;
+    let migration_units = load_migration_units(migrations_dir)?;
     let mut applied = Vec::new();
     let mut previous_version = 0;
 
-    for (version, path) in migration_files {
-        if version <= previous_version {
+    for unit in migration_units {
+        if unit.version <= previous_version {
             return Err(StorageError::Migration(format!(
                 "Migration versions must be strictly increasing: {}",
-                path.display()
+                unit.name
             )));
         }
-        previous_version = version;
+        previous_version = unit.version;
 
-        if version <= current_version {
+        if unit.version <= current_version {
             continue;
         }
 
-        let sql = std::fs::read_to_string(&path).map_err(|e| {
-            StorageError::Migration(format!("Failed to read {}: {}", path.display(), e))
-        })?;
-        let transaction = conn.transaction().map_err(|e| {
-            StorageError::Migration(format!("Failed to begin migration {}: {}", version, e))
-        })?;
-
-        info!(version, path = %path.display(), "Applying migration");
-        transaction.execute_batch(&sql).map_err(|e| {
-            StorageError::Migration(format!(
-                "Migration {} failed and was rolled back ({}): {}",
-                version,
-                path.display(),
-                e
-            ))
-        })?;
-
-        transaction
-            .execute(
-                "INSERT INTO schema_version (version, applied_count, error_count) VALUES (?1, 1, 0)",
-                rusqlite::params![version],
-            )
-            .map_err(|e| {
-                StorageError::Migration(format!(
-                    "Migration {} version record failed and was rolled back: {}",
-                    version, e
-                ))
-            })?;
-
-        transaction.commit().map_err(|e| {
-            StorageError::Migration(format!("Migration {} commit failed: {}", version, e))
-        })?;
-        applied.push(format!("{} ({})", version, path.display()));
+        apply_primary_unit(conn, &unit)?;
+        applied.push(format!("{} ({})", unit.version, unit.name));
     }
 
     Ok(applied)
+}
+
+pub fn ensure_migration_version_tables(
+    primary: &Connection,
+    cache: &Connection,
+) -> Result<(), StorageError> {
+    ensure_version_table(primary, "schema_version")?;
+    ensure_version_table(cache, "cache_schema_version")?;
+    Ok(())
+}
+
+pub fn run_coordinated_migrations(
+    primary: &mut Connection,
+    cache: &mut Connection,
+    migrations_dir: &Path,
+) -> Result<Vec<String>, StorageError> {
+    ensure_migration_version_tables(primary, cache)?;
+    let migration_units = load_migration_units(migrations_dir)?;
+    run_migration_units(primary, cache, migration_units)
+}
+
+fn run_migration_units(
+    primary: &mut Connection,
+    cache: &mut Connection,
+    migration_units: Vec<MigrationUnit>,
+) -> Result<Vec<String>, StorageError> {
+    validate_cache_state(primary, cache, &migration_units)?;
+    let current_version = current_version(primary, "schema_version")?;
+    let mut applied = Vec::new();
+    let mut previous_version = 0;
+
+    for unit in migration_units {
+        if unit.version <= previous_version {
+            return Err(StorageError::Migration(format!(
+                "Migration versions must be strictly increasing: {}",
+                unit.name
+            )));
+        }
+        previous_version = unit.version;
+
+        if unit.version <= current_version {
+            continue;
+        }
+
+        match unit.target {
+            MigrationTarget::Primary => {
+                apply_primary_unit(primary, &unit)?;
+            }
+            MigrationTarget::Cache | MigrationTarget::Coordinated => {
+                apply_cache_unit(cache, &unit)?;
+                apply_primary_record(primary, &unit)?;
+            }
+        }
+        applied.push(format!("{} ({})", unit.version, unit.name));
+    }
+
+    Ok(applied)
+}
+
+fn apply_primary_unit(conn: &mut Connection, unit: &MigrationUnit) -> Result<(), StorageError> {
+    if unit.target != MigrationTarget::Primary {
+        return Err(StorageError::Migration(format!(
+            "Migration {} cannot run in the primary-only executor",
+            unit.version
+        )));
+    }
+    let transaction = conn.transaction().map_err(|e| {
+        StorageError::Migration(format!("Failed to begin migration {}: {}", unit.version, e))
+    })?;
+    info!(version = unit.version, name = %unit.name, "Applying migration");
+    apply_source(&transaction, &unit.source, unit.version)?;
+    insert_version(&transaction, "schema_version", unit.version)?;
+    transaction.commit().map_err(|e| {
+        StorageError::Migration(format!("Migration {} commit failed: {}", unit.version, e))
+    })
+}
+
+fn apply_cache_unit(conn: &mut Connection, unit: &MigrationUnit) -> Result<(), StorageError> {
+    let transaction = conn.transaction().map_err(|e| {
+        StorageError::Migration(format!("Failed to begin cache migration {}: {}", unit.version, e))
+    })?;
+    match &unit.source {
+        MigrationSource::Coordinated { cache, .. } => cache(&transaction)?,
+        source => apply_source(&transaction, source, unit.version)?,
+    }
+    insert_version(&transaction, "cache_schema_version", unit.version)?;
+    transaction.commit().map_err(|e| {
+        StorageError::Migration(format!("Cache migration {} commit failed: {}", unit.version, e))
+    })
+}
+
+fn apply_primary_record(conn: &mut Connection, unit: &MigrationUnit) -> Result<(), StorageError> {
+    let transaction = conn.transaction().map_err(|e| {
+        StorageError::Migration(format!("Failed to begin coordinated migration {}: {}", unit.version, e))
+    })?;
+    if let MigrationSource::Coordinated { primary: Some(step), .. } = &unit.source {
+        step(&transaction)?;
+    }
+    insert_version(&transaction, "schema_version", unit.version)?;
+    transaction.commit().map_err(|e| {
+        StorageError::Migration(format!(
+            "Coordinated migration {} primary commit failed; recovery is required: {}",
+            unit.version, e
+        ))
+    })
+}
+
+fn apply_source(
+    transaction: &Transaction<'_>,
+    source: &MigrationSource,
+    version: i64,
+) -> Result<(), StorageError> {
+    match source {
+        MigrationSource::Sql(path) => {
+            let sql = std::fs::read_to_string(path).map_err(|e| {
+                StorageError::Migration(format!("Failed to read {}: {}", path.display(), e))
+            })?;
+            transaction.execute_batch(&sql).map_err(|e| {
+                StorageError::Migration(format!(
+                    "Migration {} failed and was rolled back ({}): {}",
+                    version,
+                    path.display(),
+                    e
+                ))
+            })?;
+        }
+        MigrationSource::Rust(step) => step(transaction)?,
+        MigrationSource::Coordinated { .. } => {
+            return Err(StorageError::Migration(format!(
+                "Coordinated migration {} requires the coordinated executor",
+                version
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn ensure_version_table(conn: &Connection, table: &str) -> Result<(), StorageError> {
+    let sql = format!(
+        "CREATE TABLE IF NOT EXISTS {} (\
+            version INTEGER PRIMARY KEY,\
+            applied_count INTEGER DEFAULT 0,\
+            error_count INTEGER DEFAULT 0,\
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))\
+        )",
+        table
+    );
+    conn.execute_batch(&sql)?;
+    Ok(())
+}
+
+fn current_version(conn: &Connection, table: &str) -> Result<i64, StorageError> {
+    let sql = format!("SELECT COALESCE(MAX(version), 0) FROM {}", table);
+    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+}
+
+fn insert_version(transaction: &Transaction<'_>, table: &str, version: i64) -> Result<(), StorageError> {
+    let sql = format!(
+        "INSERT INTO {} (version, applied_count, error_count) VALUES (?1, 1, 0)",
+        table
+    );
+    transaction.execute(&sql, rusqlite::params![version])?;
+    Ok(())
+}
+
+fn validate_cache_state(
+    primary: &Connection,
+    cache: &Connection,
+    units: &[MigrationUnit],
+) -> Result<(), StorageError> {
+    let primary_version = current_version(primary, "schema_version")?;
+    let cache_versions = cache
+        .prepare("SELECT version FROM cache_schema_version ORDER BY version")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for version in &cache_versions {
+        let unit = units.iter().find(|unit| unit.version == *version);
+        if unit.map(|unit| unit.target == MigrationTarget::Primary).unwrap_or(true)
+            || *version > primary_version
+        {
+            return Err(StorageError::Migration(format!(
+                "Primary/cache migration state mismatch at version {}",
+                version
+            )));
+        }
+    }
+
+    for unit in units.iter().filter(|unit| unit.target != MigrationTarget::Primary) {
+        if unit.version <= primary_version && !cache_versions.contains(&unit.version) {
+            return Err(StorageError::Migration(format!(
+                "Primary/cache migration state mismatch: primary has {}, cache is missing it",
+                unit.version
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 pub fn guard_legacy_database(conn: &Connection, database_path: &Path) -> Result<(), StorageError> {
@@ -140,7 +327,7 @@ pub fn default_migrations_dir() -> Result<PathBuf, StorageError> {
     Err(StorageError::Migration("No migrations directory found".into()))
 }
 
-fn load_migration_files(migrations_dir: &Path) -> Result<Vec<(i64, PathBuf)>, StorageError> {
+fn load_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, StorageError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(migrations_dir).map_err(|e| {
         StorageError::Migration(format!("Failed to read {}: {}", migrations_dir.display(), e))
@@ -164,9 +351,19 @@ fn load_migration_files(migrations_dir: &Path) -> Result<Vec<(i64, PathBuf)>, St
                 "Corrupted aggregate migration v001_initial.sql is not a runtime migration source".into(),
             ));
         }
-        files.push((version, path));
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string();
+        files.push(MigrationUnit {
+            version,
+            name,
+            target: MigrationTarget::Primary,
+            source: MigrationSource::Sql(path),
+        });
     }
-    files.sort_by_key(|(version, _)| *version);
+    files.sort_by_key(|unit| unit.version);
     Ok(files)
 }
 
@@ -201,6 +398,11 @@ mod tests {
             )",
         )
         .unwrap();
+    }
+
+    fn cache_step(conn: &Connection) -> Result<(), StorageError> {
+        conn.execute_batch("CREATE TABLE screen_state (screen_key TEXT PRIMARY KEY);")?;
+        Ok(())
     }
 
     #[test]
@@ -296,5 +498,55 @@ mod tests {
             .count();
         assert_eq!(backup_count, 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn applies_coordinated_cache_migration_and_records_both_versions() {
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+        ensure_migration_version_tables(&primary, &cache).unwrap();
+        let units = vec![MigrationUnit {
+            version: 15,
+            name: "screen_state".into(),
+            target: MigrationTarget::Coordinated,
+            source: MigrationSource::Coordinated {
+                cache: cache_step,
+                primary: None,
+            },
+        }];
+
+        run_migration_units(&mut primary, &mut cache, units).unwrap();
+
+        assert!(database_object_exists(&cache, "screen_state").unwrap());
+        assert!(!database_object_exists(&primary, "screen_state").unwrap());
+        assert_eq!(current_version(&primary, "schema_version").unwrap(), 15);
+        assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
+    }
+
+    #[test]
+    fn blocks_primary_cache_version_mismatch() {
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+        ensure_migration_version_tables(&primary, &cache).unwrap();
+        primary
+            .execute(
+                "INSERT INTO schema_version (version, applied_count, error_count) VALUES (15, 1, 0)",
+                [],
+            )
+            .unwrap();
+        let units = vec![MigrationUnit {
+            version: 15,
+            name: "screen_state".into(),
+            target: MigrationTarget::Coordinated,
+            source: MigrationSource::Coordinated {
+                cache: cache_step,
+                primary: None,
+            },
+        }];
+
+        let error = run_migration_units(&mut primary, &mut cache, units).unwrap_err();
+
+        assert!(error.to_string().contains("mismatch"));
+        assert!(!database_object_exists(&cache, "screen_state").unwrap());
     }
 }

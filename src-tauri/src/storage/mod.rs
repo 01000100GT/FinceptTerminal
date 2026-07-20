@@ -5,7 +5,10 @@ mod migrations;
 mod secure;
 
 pub use database::Database;
-pub use migrations::{default_migrations_dir, guard_legacy_database, run_migrations};
+pub use migrations::{
+    default_migrations_dir, ensure_migration_version_tables, guard_legacy_database,
+    run_coordinated_migrations,
+};
 
 
 use std::path::PathBuf;
@@ -38,19 +41,15 @@ impl StorageManager {
         let cache = Database::open(&cache_path)?;
 
         {
-            let mut conn = primary.conn.lock().map_err(|e| {
+            let mut primary_conn = primary.conn.lock().map_err(|e| {
                 StorageError::Migration(format!("Failed to lock database: {}", e))
             })?;
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_version (
-                    version INTEGER PRIMARY KEY,
-                    applied_count INTEGER DEFAULT 0,
-                    error_count INTEGER DEFAULT 0,
-                    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-                );",
-            )?;
-            guard_legacy_database(&conn, &primary_path)?;
-            run_migrations(&mut conn, &migrations_dir)?;
+            let mut cache_conn = cache.conn.lock().map_err(|e| {
+                StorageError::Migration(format!("Failed to lock cache database: {}", e))
+            })?;
+            ensure_migration_version_tables(&primary_conn, &cache_conn)?;
+            guard_legacy_database(&primary_conn, &primary_path)?;
+            run_coordinated_migrations(&mut primary_conn, &mut cache_conn, &migrations_dir)?;
         }
 
         Ok(Self { primary, cache })
