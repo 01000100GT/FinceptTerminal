@@ -103,7 +103,20 @@ impl PythonRunner {
         let results_clone = results.clone();
         
         self.run(&args, move |json| {
-            results_clone.lock().unwrap().push(json);
+            // Python emits either a single quote object or a JSON array of quotes.
+            // Normalize both forms into individual quote objects.
+            match json {
+                Value::Array(items) => {
+                    let mut guard = results_clone.lock().unwrap();
+                    for item in items {
+                        guard.push(item);
+                    }
+                }
+                Value::Object(_) => {
+                    results_clone.lock().unwrap().push(json);
+                }
+                _ => {}
+            }
             Ok(())
         }).await?;
         
@@ -148,5 +161,49 @@ mod tests {
         let result = runner.batch_quotes(&[]).await;
         // Should fail with ProcessSpawn due to nonexistent executable
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_array_normalization_logic() {
+        // Verify the normalization logic that batch_quotes uses:
+        // a JSON array of quotes must flatten into individual quote objects.
+        let python_output = serde_json::json!([
+            {"symbol": "AAPL", "price": 326.59},
+            {"symbol": "601166.SS", "price": 17.96}
+        ]);
+
+        let mut flattened: Vec<Value> = Vec::new();
+        match python_output {
+            Value::Array(items) => {
+                for item in items {
+                    flattened.push(item);
+                }
+            }
+            Value::Object(_) => flattened.push(python_output),
+            _ => {}
+        }
+
+        assert_eq!(flattened.len(), 2);
+        assert_eq!(flattened[0]["symbol"], "AAPL");
+        assert_eq!(flattened[1]["symbol"], "601166.SS");
+    }
+
+    #[test]
+    fn test_single_object_normalization_logic() {
+        let python_output = serde_json::json!({"symbol": "AAPL", "price": 326.59});
+
+        let mut flattened: Vec<Value> = Vec::new();
+        match python_output {
+            Value::Array(items) => {
+                for item in items {
+                    flattened.push(item);
+                }
+            }
+            Value::Object(_) => flattened.push(python_output),
+            _ => {}
+        }
+
+        assert_eq!(flattened.len(), 1);
+        assert_eq!(flattened[0]["symbol"], "AAPL");
     }
 }
