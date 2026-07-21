@@ -8,6 +8,9 @@ use super::migration_steps;
 
 pub type MigrationStep = fn(&Connection) -> Result<(), StorageError>;
 
+const FIRST_MIGRATION_VERSION: i64 = 1;
+const LAST_MIGRATION_VERSION: i64 = 50;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrationTarget {
     Primary,
@@ -71,8 +74,8 @@ pub fn run_coordinated_migrations(
     cache: &mut Connection,
     migrations_dir: &Path,
 ) -> Result<Vec<String>, StorageError> {
-    ensure_migration_version_tables(primary, cache)?;
     let migration_units = load_migration_units(migrations_dir)?;
+    ensure_migration_version_tables(primary, cache)?;
     run_migration_units(primary, cache, migration_units)
 }
 
@@ -327,7 +330,28 @@ pub fn default_migrations_dir() -> Result<PathBuf, StorageError> {
     Err(StorageError::Migration("No migrations directory found".into()))
 }
 
+pub fn resolve_migrations_dir(
+    bundled_migrations_dir: Option<PathBuf>,
+    development: bool,
+) -> Result<PathBuf, StorageError> {
+    if development {
+        return default_migrations_dir();
+    }
+
+    bundled_migrations_dir
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| StorageError::Migration("Packaged migrations directory not found".into()))
+}
+
 fn load_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, StorageError> {
+    let files = load_migration_units_unvalidated(migrations_dir)?;
+    validate_migration_catalog(&files, migrations_dir)?;
+    Ok(files)
+}
+
+fn load_migration_units_unvalidated(
+    migrations_dir: &Path,
+) -> Result<Vec<MigrationUnit>, StorageError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(migrations_dir).map_err(|e| {
         StorageError::Migration(format!("Failed to read {}: {}", migrations_dir.display(), e))
@@ -377,8 +401,41 @@ fn load_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, Sto
     Ok(files)
 }
 
+fn validate_migration_catalog(
+    units: &[MigrationUnit],
+    migrations_dir: &Path,
+) -> Result<(), StorageError> {
+    let unsupported: Vec<i64> = units
+        .iter()
+        .map(|unit| unit.version)
+        .filter(|version| !(FIRST_MIGRATION_VERSION..=LAST_MIGRATION_VERSION).contains(version))
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(StorageError::Migration(format!(
+            "Unsupported migration versions {:?} in {}",
+            unsupported,
+            migrations_dir.display()
+        )));
+    }
+
+    let available: std::collections::HashSet<i64> =
+        units.iter().map(|unit| unit.version).collect();
+    let missing: Vec<i64> = (FIRST_MIGRATION_VERSION..=LAST_MIGRATION_VERSION)
+        .filter(|version| !available.contains(version))
+        .collect();
+    if !missing.is_empty() {
+        return Err(StorageError::Migration(format!(
+            "Missing migration versions {:?} in {}",
+            missing,
+            migrations_dir.display()
+        )));
+    }
+
+    Ok(())
+}
+
 fn load_sql_migration_units(migrations_dir: &Path) -> Result<Vec<MigrationUnit>, StorageError> {
-    Ok(load_migration_units(migrations_dir)?
+    Ok(load_migration_units_unvalidated(migrations_dir)?
         .into_iter()
         .filter(|unit| matches!(unit.source, MigrationSource::Sql(_)))
         .collect())
@@ -420,6 +477,109 @@ mod tests {
     fn cache_step(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch("CREATE TABLE screen_state (screen_key TEXT PRIMARY KEY);")?;
         Ok(())
+    }
+
+    #[test]
+    fn resolves_source_migrations_in_development() {
+        let stale = temp_dir();
+        fs::create_dir_all(&stale).unwrap();
+
+        let resolved = resolve_migrations_dir(Some(stale.clone()), true).unwrap();
+
+        assert_eq!(
+            resolved,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
+        );
+        fs::remove_dir_all(stale).unwrap();
+    }
+
+    #[test]
+    fn resolves_bundled_migrations_in_packaged_execution() {
+        let bundled = temp_dir();
+        fs::create_dir_all(&bundled).unwrap();
+
+        assert_eq!(
+            resolve_migrations_dir(Some(bundled.clone()), false).unwrap(),
+            bundled
+        );
+        assert!(resolve_migrations_dir(None, false).is_err());
+        fs::remove_dir_all(bundled).unwrap();
+    }
+
+    #[test]
+    fn rejects_stale_catalog_before_database_mutation() {
+        let stale = temp_dir();
+        fs::create_dir_all(&stale).unwrap();
+        for version in 1..=9 {
+            fs::write(
+                stale.join(format!("v{:03}_stale.sql", version)),
+                format!("CREATE TABLE stale_{} (id INTEGER);", version),
+            )
+            .unwrap();
+        }
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+
+        let error = run_coordinated_migrations(&mut primary, &mut cache, &stale).unwrap_err();
+
+        assert!(error.to_string().contains("Missing migration versions"));
+        assert!(error.to_string().contains("10"));
+        assert!(!database_object_exists(&primary, "schema_version").unwrap());
+        assert!(!database_object_exists(&cache, "cache_schema_version").unwrap());
+        assert!(!database_object_exists(&primary, "stale_1").unwrap());
+        fs::remove_dir_all(stale).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_and_unsupported_catalog_versions() {
+        let duplicate = temp_dir();
+        fs::create_dir_all(&duplicate).unwrap();
+        fs::write(duplicate.join("v014_duplicate.sql"), "SELECT 1;").unwrap();
+        let duplicate_error = match load_migration_units(&duplicate) {
+            Ok(_) => panic!("duplicate catalog should fail"),
+            Err(error) => error,
+        };
+        assert!(duplicate_error.to_string().contains("Duplicate migration version 14"));
+        fs::remove_dir_all(duplicate).unwrap();
+
+        let unsupported = temp_dir();
+        fs::create_dir_all(&unsupported).unwrap();
+        for entry in fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+            .unwrap()
+        {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), unsupported.join(entry.file_name())).unwrap();
+        }
+        fs::write(unsupported.join("v051_unsupported.sql"), "SELECT 1;").unwrap();
+        let unsupported_error = match load_migration_units(&unsupported) {
+            Ok(_) => panic!("unsupported catalog should fail"),
+            Err(error) => error,
+        };
+        assert!(unsupported_error.to_string().contains("Unsupported migration versions [51]"));
+        fs::remove_dir_all(unsupported).unwrap();
+    }
+
+    #[test]
+    fn development_resolver_applies_every_supported_version() {
+        let stale = temp_dir();
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("v001_stale.sql"), "CREATE TABLE stale (id INTEGER);").unwrap();
+        let migrations_dir = resolve_migrations_dir(Some(stale.clone()), true).unwrap();
+        let mut primary = Connection::open_in_memory().unwrap();
+        let mut cache = Connection::open_in_memory().unwrap();
+
+        run_coordinated_migrations(&mut primary, &mut cache, &migrations_dir).unwrap();
+
+        let versions: Vec<i64> = primary
+            .prepare("SELECT version FROM schema_version ORDER BY version")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(versions, (1..=50).collect::<Vec<_>>());
+        assert_eq!(current_version(&cache, "cache_schema_version").unwrap(), 15);
+        fs::remove_dir_all(stale).unwrap();
     }
 
     #[test]

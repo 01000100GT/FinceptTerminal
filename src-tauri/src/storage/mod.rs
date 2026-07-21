@@ -7,7 +7,7 @@ mod secure;
 
 pub use database::Database;
 pub use migrations::{
-    default_migrations_dir, ensure_migration_version_tables, guard_legacy_database,
+    ensure_migration_version_tables, guard_legacy_database, resolve_migrations_dir,
     run_coordinated_migrations,
 };
 

@@ -50,11 +50,11 @@ pub fn run() {
                 .resource_dir()
                 .ok()
                 .map(|path| path.join("migrations"));
-            let migrations_dir = match resource_migrations.filter(|path| path.is_dir()) {
-                Some(path) => path,
-                None => storage::default_migrations_dir()
-                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?,
-            };
+            let migrations_dir = storage::resolve_migrations_dir(
+                resource_migrations,
+                cfg!(debug_assertions),
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
             let storage = Arc::new(storage::StorageManager::new(
                     std::path::PathBuf::from("fincept.db"),
                     std::path::PathBuf::from("fincept_cache.db"),
