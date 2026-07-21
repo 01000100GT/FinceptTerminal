@@ -28,7 +28,8 @@
   "bundle": {
     "active": true,
     "resources": [
-      "migrations"
+      "migrations",
+      "../fincept-qt/scripts/yfinance_data.py"
     ],
     "targets": "all",
     "icon": [

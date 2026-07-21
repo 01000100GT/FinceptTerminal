@@ -15,6 +15,7 @@ use tauri::Manager;
 use services::market_data_service::MarketDataService;
 use services::news_rss_service::NewsRssService;
 use python_runner::daemon::DaemonClient;
+use python_runner::runtime::{RuntimeCandidates, resolve_runtime};
 
 pub struct AppState {
     pub datahub: Arc<datahub::DataHub>,
@@ -37,9 +38,19 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             let datahub = Arc::new(datahub::DataHub::new(app.handle().clone()));
+            
+            // Resolve Python runtime
+            let project_root = std::env::current_dir()
+                .expect("Failed to get current directory")
+                .parent()
+                .expect("Failed to get parent directory")
+                .to_path_buf();
+            let runtime_candidates = RuntimeCandidates::for_development(&project_root);
+            let runtime = resolve_runtime(runtime_candidates)
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, e)) })?;
+            
             let python_runner = Arc::new(python_runner::PythonRunner::new(
-                std::path::PathBuf::from("venv-numpy1"),
-                std::path::PathBuf::from("venv-numpy2"),
+                runtime.clone(),
                 vec![
                     ("ALPHA_VANTAGE_KEY".into(), "demo".into()),
                     ("POLYGON_KEY".into(), "demo".into()),
@@ -86,9 +97,7 @@ pub fn run() {
             });
 
             // Initialize yfinance daemon and MarketDataService
-            let daemon = Arc::new(DaemonClient::new(
-                std::path::PathBuf::from("venv-numpy2"),
-            ));
+            let daemon = Arc::new(DaemonClient::new(runtime.clone()));
             let market_service = Arc::new(MarketDataService::new(datahub.clone(), daemon.clone()));
             let hub = datahub.clone();
             let ms = market_service.clone();

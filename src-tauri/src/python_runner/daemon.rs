@@ -1,14 +1,15 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
+
+use super::runtime::PythonRuntime;
 
 #[derive(Error, Debug)]
 pub enum DaemonError {
@@ -29,7 +30,7 @@ pub enum DaemonError {
 }
 
 pub struct DaemonClient {
-    venv: PathBuf,
+    runtime: PythonRuntime,
     pool: Arc<Semaphore>,
     inner: Mutex<Option<DaemonInner>>,
     max_retries: u32,
@@ -44,9 +45,9 @@ struct DaemonInner {
 }
 
 impl DaemonClient {
-    pub fn new(venv: PathBuf) -> Self {
+    pub fn new(runtime: PythonRuntime) -> Self {
         Self {
-            venv,
+            runtime,
             pool: Arc::new(Semaphore::new(3)),
             inner: Mutex::new(None),
             max_retries: 5,
@@ -63,11 +64,8 @@ impl DaemonClient {
     }
 
     async fn spawn_daemon(&self) -> Result<DaemonInner, DaemonError> {
-        let python = self.venv.join("bin/python");
-        let script = "fincept-qt/scripts/yfinance_data.py";
-
-        let mut child = Command::new(&python)
-            .arg(script)
+        let mut child = Command::new(&self.runtime.executable)
+            .arg(&self.runtime.script)
             .arg("--daemon")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -209,7 +207,9 @@ impl DaemonClient {
     pub async fn batch_quotes(&self, symbols: &[&str]) -> Result<Value, DaemonError> {
         let payload = serde_json::json!({
             "action": "batch_quotes",
-            "payload": symbols
+            "payload": {
+                "symbols": symbols
+            }
         });
         self.send_and_recv(payload).await
     }
@@ -217,7 +217,9 @@ impl DaemonClient {
     pub async fn batch_sparklines(&self, symbols: &[&str]) -> Result<Value, DaemonError> {
         let payload = serde_json::json!({
             "action": "batch_sparklines",
-            "payload": symbols
+            "payload": {
+                "symbols": symbols
+            }
         });
         self.send_and_recv(payload).await
     }
@@ -246,11 +248,12 @@ mod tests {
 
     #[test]
     fn test_frame_encoding() {
-        let payload = serde_json::json!({"action": "batch_quotes", "payload": ["AAPL"]});
+        let payload = serde_json::json!({"action": "batch_quotes", "payload": {"symbols": ["AAPL"]}});
         let bytes = serde_json::to_vec(&payload).unwrap();
         assert!(!bytes.is_empty());
         let decoded: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded["action"], "batch_quotes");
+        assert_eq!(decoded["payload"]["symbols"][0], "AAPL");
     }
 
     #[tokio::test]
@@ -261,9 +264,11 @@ mod tests {
             return;
         }
 
-        let daemon = DaemonClient::new(
-            std::path::PathBuf::from("venv-numpy2"),
-        );
+        let runtime = PythonRuntime {
+            executable: std::path::PathBuf::from("venv-numpy2/bin/python3"),
+            script: std::path::PathBuf::from("fincept-qt/scripts/yfinance_data.py"),
+        };
+        let daemon = DaemonClient::new(runtime);
 
         daemon.ensure_running().await.expect("Daemon should start");
         let result = daemon.batch_quotes(&["AAPL", "MSFT"]).await.expect("batch_quotes should succeed");

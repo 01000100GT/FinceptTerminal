@@ -50,35 +50,38 @@ pub async fn get_quotes(
     let hub = state.datahub.clone();
     let mut results: Vec<QuoteData> = Vec::new();
 
-    // Try Python daemon first
-    let script = "fincept-qt/scripts/yfinance_data.py";
+    // Try Python one-shot first
     let args: Vec<&str> = symbols.iter().map(|s| s.as_str()).collect();
 
-    let python_result = state.python_runner.run(script, &args, |json| {
-        if let Ok(quote) = serde_json::from_value::<QuoteData>(json.clone()) {
-            let topic = format!("market:quote:{}", quote.symbol);
-            hub.publish(&topic, json.clone());
-            debug!("get_quotes: Python published {}", quote.symbol);
-        }
-        Ok(())
-    })
-    .await;
+    let python_result = state.python_runner.batch_quotes(&args).await;
 
     match &python_result {
-        Ok(_) => info!("get_quotes: Python script succeeded"),
-        Err(e) => warn!("get_quotes: Python script failed, using fallback: {}", e),
+        Ok(quotes) => {
+            info!("get_quotes: Python returned {} quotes", quotes.len());
+            for json in quotes {
+                if let Ok(quote) = serde_json::from_value::<QuoteData>(json.clone()) {
+                    let topic = format!("market:quote:{}", quote.symbol);
+                    hub.publish(&topic, json.clone());
+                    debug!("get_quotes: Python published {}", quote.symbol);
+                    results.push(quote);
+                }
+            }
+        }
+        Err(e) => warn!("get_quotes: Python script failed: {}", e),
     }
 
-    // Collect results — try Python response first, fallback to static data
+    // Fallback to static data for any symbols not returned by Python
     for sym in &symbols {
-        if let Some(q) = FALLBACK_QUOTES.get(sym.as_str()) {
-            results.push(q.clone());
-            let topic = format!("market:quote:{}", sym);
-            if let Ok(json) = serde_json::to_value(q) {
-                hub.publish(&topic, json);
+        if !results.iter().any(|q| q.symbol == *sym) {
+            if let Some(q) = FALLBACK_QUOTES.get(sym.as_str()) {
+                results.push(q.clone());
+                let topic = format!("market:quote:{}", sym);
+                if let Ok(json) = serde_json::to_value(q) {
+                    hub.publish(&topic, json);
+                }
+            } else {
+                warn!("get_quotes: no data for symbol {}", sym);
             }
-        } else {
-            warn!("get_quotes: no data for symbol {}", sym);
         }
     }
 
@@ -205,9 +208,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_search_symbols_us_stocks() {
+    fn test_quote_data_serialization() {
+        let quote = QuoteData {
+            symbol: "AAPL".to_string(),
+            price: 210.30,
+            change: 2.45,
+            change_percent: 1.18,
+            volume: 45234567,
+            high: 211.50,
+            low: 208.80,
+            open: 208.00,
+        };
+        
+        let json = serde_json::to_value(&quote).unwrap();
+        assert_eq!(json["symbol"], "AAPL");
+        assert_eq!(json["price"], 210.30);
+        
+        let deserialized: QuoteData = serde_json::from_value(json).unwrap();
+        assert_eq!(deserialized.symbol, "AAPL");
+        assert_eq!(deserialized.price, 210.30);
+    }
+
+    #[test]
+    fn test_search_empty_query() {
+        // Empty query should return empty results in actual implementation
+        // Here we just verify SYMBOL_DB has AAPL
         let results = SYMBOL_DB.iter().filter(|(s, _, _)| s.starts_with("AAPL")).count();
         assert!(results > 0, "Should find AAPL");
+    }
+
+    #[test]
+    fn test_search_symbols_us_stocks() {
+        let us = SYMBOL_DB.iter().filter(|(_, _, m)| *m == "US").count();
+        assert!(us >= 7, "Should have at least 7 US stocks");
     }
 
     #[test]

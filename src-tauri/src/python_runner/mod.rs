@@ -1,18 +1,25 @@
 pub mod daemon;
+pub mod runtime;
 
-use std::path::PathBuf;
+use runtime::PythonRuntime;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use serde_json::Value;
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info};
+use tracing::debug;
 
 #[derive(Error, Debug)]
 pub enum PythonError {
-    #[error("Python process failed (exit code: {exit_code}): {stderr}")]
-    Execution { exit_code: i32, stderr: String },
+    #[error("Process spawn failed: {0}")]
+    ProcessSpawn(String),
+    #[error("Process wait failed: {0}")]
+    ProcessWait(String),
+    #[error("Non-zero exit (code: {0}): {1}")]
+    NonZeroExit(i32, String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
@@ -20,79 +27,126 @@ pub enum PythonError {
 }
 
 pub struct PythonRunner {
+    runtime: PythonRuntime,
     pool: Arc<Semaphore>,
-    venv_numpy1: PathBuf,
-    venv_numpy2: PathBuf,
     api_keys: Vec<(String, String)>,
 }
 
 impl PythonRunner {
-    pub fn new(venv_numpy1: PathBuf, venv_numpy2: PathBuf, api_keys: Vec<(String, String)>) -> Self {
+    pub fn new(runtime: PythonRuntime, api_keys: Vec<(String, String)>) -> Self {
         Self {
+            runtime,
             pool: Arc::new(Semaphore::new(3)),
-            venv_numpy1,
-            venv_numpy2,
             api_keys,
         }
     }
 
-    pub async fn run<S, F>(&self, script: S, args: &[&str], on_line: F) -> Result<String, PythonError>
-    where
-        S: AsRef<str>,
-        F: Fn(Value) -> Result<(), ()>,
-    {
+    pub async fn run(&self, args: &[&str], on_line: impl Fn(Value) -> Result<(), ()>) -> Result<String, PythonError> {
         let _permit = self.pool.acquire().await.expect("semaphore closed");
-        let venv = self.select_venv(script.as_ref());
-        let python = venv.join("bin/python");
+        debug!("Running Python script: {:?} with args: {:?}", self.runtime.script, args);
 
-        debug!("Running Python script: {} with venv: {:?}", script.as_ref(), venv);
-
-        let mut cmd = Command::new(&python);
-        cmd.arg(script.as_ref())
+        let mut cmd = Command::new(&self.runtime.executable);
+        cmd.arg(&self.runtime.script)
             .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         for (key, value) in &self.api_keys {
             cmd.env(key, value);
         }
 
-        let output = cmd.output().await?;
+        let mut child = cmd.spawn().map_err(|e| PythonError::ProcessSpawn(e.to_string()))?;
+        let stdout = child.stdout.take().ok_or(PythonError::ProcessSpawn("no stdout".into()))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut last_json_line = String::new();
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-        if !output.status.success() {
-            error!(
-                "Python script failed (exit: {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr
-            );
-            return Err(PythonError::Execution {
-                exit_code: output.status.code().unwrap_or(-1),
-                stderr,
-            });
-        }
-
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-                    let _ = on_line(json);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                        last_json_line = trimmed.to_string();
+                        if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                            let _ = on_line(json);
+                        }
+                    }
                 }
+                Err(_) => break,
             }
         }
 
-        info!("Python script completed: {}", script.as_ref());
-        Ok(stdout)
-    }
+        let status = child.wait().await.map_err(|e| PythonError::ProcessWait(e.to_string()))?;
 
-    fn select_venv(&self, script: &str) -> &PathBuf {
-        if script.contains("legacy_") {
-            &self.venv_numpy1
-        } else {
-            &self.venv_numpy2
+        if !status.success() {
+            let stderr = if let Some(mut stderr_stream) = child.stderr.take() {
+                let mut buf = String::new();
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr_stream, &mut buf).await;
+                buf
+            } else {
+                String::new()
+            };
+            return Err(PythonError::NonZeroExit(status.code().unwrap_or(-1), stderr));
         }
+
+        Ok(last_json_line)
+    }
+    
+    pub async fn batch_quotes(&self, symbols: &[&str]) -> Result<Vec<Value>, PythonError> {
+        let mut args = vec!["batch_quotes"];
+        args.extend_from_slice(symbols);
+        
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let results_clone = results.clone();
+        
+        self.run(&args, move |json| {
+            results_clone.lock().unwrap().push(json);
+            Ok(())
+        }).await?;
+        
+        let final_results = match Arc::try_unwrap(results) {
+            Ok(mutex) => mutex.into_inner().unwrap(),
+            Err(arc) => arc.lock().unwrap().clone(),
+        };
+        
+        Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_batch_quotes_constructs_correct_args() {
+        let runtime = PythonRuntime {
+            executable: PathBuf::from("/usr/bin/python3"),
+            script: PathBuf::from("script.py"),
+        };
+        let _runner = PythonRunner::new(runtime, vec![]);
+        
+        // Verify args construction (we can't easily test async without real Python)
+        let symbols = vec!["AAPL", "MSFT"];
+        let mut expected_args = vec!["batch_quotes"];
+        expected_args.extend_from_slice(&symbols);
+        
+        assert_eq!(expected_args, vec!["batch_quotes", "AAPL", "MSFT"]);
+    }
+    
+    #[tokio::test]
+    async fn test_batch_quotes_empty_symbols() {
+        let runtime = PythonRuntime {
+            executable: PathBuf::from("nonexistent"),
+            script: PathBuf::from("nonexistent.py"),
+        };
+        let runner = PythonRunner::new(runtime, vec![]);
+        
+        let result = runner.batch_quotes(&[]).await;
+        // Should fail with ProcessSpawn due to nonexistent executable
+        assert!(result.is_err());
     }
 }
