@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::collections::HashSet;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -10,6 +11,9 @@ use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::datahub::DataHub;
+use crate::storage::repositories::news_article_repository::{NewsArticleRepository, NewsArticleRepositoryPort};
+use crate::storage::StorageManager;
+use super::news_enrichment;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct NewsArticle {
@@ -22,6 +26,25 @@ pub struct NewsArticle {
     pub region: String,
     pub sort_ts: i64,
     pub tier: i32,
+    // Enrichment fields
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sentiment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_cat: Option<String>,
+    #[serde(default)]
+    pub threat_conf: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tickers: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub source_flag: i32,
 }
 
 struct FeedSource {
@@ -49,21 +72,36 @@ const FEEDS: &[FeedSource] = &[
 
 pub struct NewsRssService {
     datahub: Arc<DataHub>,
+    storage: Option<Arc<StorageManager>>,
     client: Client,
     last_refresh: Mutex<Option<Instant>>,
 }
 
 impl NewsRssService {
     pub fn new(datahub: Arc<DataHub>) -> Self {
+        let mut builder = Client::builder()
+            .timeout(Duration::from_secs(4))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+
+        if let Ok(proxy) = std::env::var("NEWS_HTTP_PROXY") {
+            if !proxy.trim().is_empty() {
+                if let Ok(configured_proxy) = reqwest::Proxy::all(proxy.trim()) {
+                    builder = builder.proxy(configured_proxy);
+                }
+            }
+        }
+
         Self {
             datahub,
-            client: Client::builder()
-                .timeout(Duration::from_secs(4))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .build()
-                .unwrap(),
+            storage: None,
+            client: builder.build().unwrap_or_else(|_| Client::new()),
             last_refresh: Mutex::new(None),
         }
+    }
+
+    pub fn with_storage(mut self, storage: Arc<StorageManager>) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub async fn refresh(&self) -> Vec<NewsArticle> {
@@ -107,8 +145,32 @@ impl NewsRssService {
             }
         }
 
+        let mut seen = HashSet::new();
+        articles.retain(|article| {
+            let key = if article.link.is_empty() {
+                article.headline.to_lowercase()
+            } else {
+                article.link.to_lowercase()
+            };
+            seen.insert(key)
+        });
         articles.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts));
         articles.truncate(200);
+
+        if let Some(storage) = &self.storage {
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(mut conn) = storage.primary.conn.lock() {
+                let mut repository = NewsArticleRepository::new(&mut conn);
+                if !articles.is_empty() {
+                    if let Err(error) = repository.upsert_batch(&articles) {
+                        debug!("News cache write failed: {}", error);
+                    }
+                } else {
+                    articles = repository.load_recent(now - 3600, None, 200).unwrap_or_default();
+                }
+                let _ = repository.prune_older_than(now - 3600);
+            }
+        }
 
         info!("News RSS: {} articles from {} feeds", articles.len(), FEEDS.len());
 
@@ -116,6 +178,35 @@ impl NewsRssService {
             let hub = self.datahub.clone();
             let json = serde_json::to_value(&articles).unwrap_or_default();
             hub.publish("news:general", json);
+
+            let mut categories = std::collections::HashSet::new();
+            let mut tickers = std::collections::HashSet::new();
+            for article in &articles {
+                categories.insert(article.category.clone());
+                if let Some(article_tickers) = &article.tickers {
+                    for ticker in article_tickers.split(',').take(50) {
+                        tickers.insert(ticker.to_uppercase());
+                    }
+                }
+            }
+
+            for category in categories {
+                let payload: Vec<_> = articles
+                    .iter()
+                    .filter(|article| article.category == category)
+                    .cloned()
+                    .collect();
+                hub.publish(&format!("news:category:{category}"), serde_json::to_value(payload).unwrap_or_default());
+            }
+
+            for ticker in tickers.into_iter().take(50) {
+                let payload: Vec<_> = articles
+                    .iter()
+                    .filter(|article| article.tickers.as_deref().unwrap_or("").split(',').any(|value| value == ticker))
+                    .cloned()
+                    .collect();
+                hub.publish(&format!("news:symbol:{ticker}"), serde_json::to_value(payload).unwrap_or_default());
+            }
         }
 
         let mut last = self.last_refresh.lock().await;
@@ -167,7 +258,7 @@ fn parse_rss(xml: &str, feed_id: &str, source: &str, category: &str, region: &st
                 if tag == "item" && in_item && !title.is_empty() {
                     idx += 1;
                     let now = chrono::Utc::now().timestamp();
-                    articles.push(NewsArticle {
+                    let mut article = NewsArticle {
                         id: format!("{}-{}-{}", feed_id, now, idx),
                         headline: title.clone(),
                         summary: strip_html(&desc).chars().take(300).collect(),
@@ -177,13 +268,25 @@ fn parse_rss(xml: &str, feed_id: &str, source: &str, category: &str, region: &st
                         region: region.to_string(),
                         sort_ts: parse_date(&date_str).unwrap_or(now),
                         tier,
-                    });
+                        priority: None,
+                        sentiment: None,
+                        impact: None,
+                        threat_level: None,
+                        threat_cat: None,
+                        threat_conf: 0.0,
+                        tickers: None,
+                        lang: None,
+                        source_flag: 1,
+                    };
+                    normalize_article(&mut article);
+                    news_enrichment::enrich_article(&mut article);
+                    articles.push(article);
                     in_item = false;
                 }
                 if tag == "entry" && in_entry && !title.is_empty() {
                     idx += 1;
                     let now = chrono::Utc::now().timestamp();
-                    articles.push(NewsArticle {
+                    let mut article = NewsArticle {
                         id: format!("{}-{}-{}", feed_id, now, idx),
                         headline: title.clone(),
                         summary: strip_html(&desc).chars().take(300).collect(),
@@ -193,7 +296,19 @@ fn parse_rss(xml: &str, feed_id: &str, source: &str, category: &str, region: &st
                         region: region.to_string(),
                         sort_ts: parse_date(&date_str).unwrap_or(now),
                         tier,
-                    });
+                        priority: None,
+                        sentiment: None,
+                        impact: None,
+                        threat_level: None,
+                        threat_cat: None,
+                        threat_conf: 0.0,
+                        tickers: None,
+                        lang: None,
+                        source_flag: 1,
+                    };
+                    normalize_article(&mut article);
+                    news_enrichment::enrich_article(&mut article);
+                    articles.push(article);
                     in_entry = false;
                 }
             }
@@ -229,6 +344,16 @@ fn strip_html(html: &str) -> String {
     result.trim().to_string()
 }
 
+fn normalize_article(article: &mut NewsArticle) {
+    article.headline = strip_html(&article.headline);
+    article.summary = strip_html(&article.summary);
+    article.source = article.source.trim().to_string();
+    article.link = article.link.trim().to_string();
+    article.category = article.category.trim().to_uppercase();
+    article.region = article.region.trim().to_uppercase();
+    article.lang = None;
+}
+
 fn parse_date(s: &str) -> Option<i64> {
     // Try common RSS date formats
     for fmt in &["%a, %d %b %Y %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ"] {
@@ -237,4 +362,26 @@ fn parse_date(s: &str) -> Option<i64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_enriches_rss_article() {
+        let xml = r#"<rss><channel><item><title>Breaking market crash $AAPL</title><description>Stocks plunge amid crisis</description><link>https://example.com/news</link><pubDate>Tue, 21 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>"#;
+        let articles = parse_rss(xml, "test", "Test", "MARKETS", "GLOBAL", 1);
+
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].priority.as_deref(), Some("URGENT"));
+        assert_eq!(articles[0].sentiment.as_deref(), Some("NEGATIVE"));
+        assert_eq!(articles[0].tickers.as_deref(), Some("AAPL"));
+        assert_eq!(articles[0].lang.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn strips_html_and_collapses_whitespace() {
+        assert_eq!(strip_html("<p>One</p>\n  Two"), "One Two");
+    }
 }

@@ -21,6 +21,7 @@ pub struct AppState {
     pub datahub: Arc<datahub::DataHub>,
     pub python_runner: Arc<python_runner::PythonRunner>,
     pub storage: Arc<storage::StorageManager>,
+    pub news_service: Arc<NewsRssService>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -78,9 +79,10 @@ pub fn run() {
                 ttl_ms: 600_000,  // 10 minutes
                 ..Default::default()
             };
-            datahub.set_policy("news:general", news_policy);
+            datahub.set_policy("news:general", news_policy.clone());
+            datahub.set_pattern_policy("news:*", news_policy);
 
-            let news_service = Arc::new(NewsRssService::new(datahub.clone()));
+            let news_service = Arc::new(NewsRssService::new(datahub.clone()).with_storage(storage.clone()));
             let ns = news_service.clone();
             tauri::async_runtime::spawn(async move {
                 ns.refresh().await;
@@ -111,6 +113,7 @@ pub fn run() {
                 datahub: datahub.clone(),
                 python_runner: python_runner.clone(),
                 storage: storage.clone(),
+                news_service: news_service.clone(),
             });
 
             Ok(())
@@ -132,6 +135,10 @@ pub fn run() {
             commands::portfolio_commands::get_portfolios,
             commands::portfolio_commands::get_portfolio_summary,
             commands::news_commands::refresh_news,
+            commands::news_commands::get_news,
+            commands::news_commands::get_top_news,
+            commands::news_commands::search_news,
+            commands::news_commands::get_news_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fincept Terminal");
