@@ -85,6 +85,85 @@ def get_stock_zh_a_spot():
     """Get A-shares realtime spot (Sina)"""
     return safe_call(ak.stock_zh_a_spot)
 
+def _quote_value(row, *names):
+    for name in names:
+        if name in row:
+            value = row[name]
+            if pd.isna(value):
+                return None
+            return value
+    return None
+
+def _quote_number(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+def _quote_snapshot(endpoint, source, fetcher, symbols):
+    result = safe_call(fetcher)
+    if not result.get("success"):
+        return {
+            "success": False,
+            "endpoint": endpoint,
+            "data": [],
+            "count": 0,
+            "error": result.get("error", "Quote source unavailable")
+        }
+
+    requested = {symbol.strip() for symbol in symbols if symbol.strip()}
+    rows = result.get("data", [])
+    if requested:
+        rows = [
+            row for row in rows
+            if str(_quote_value(row, "代码", "code", "symbol")).strip() in requested
+        ]
+
+    data = []
+    for row in rows:
+        data.append({
+            "symbol": _quote_value(row, "代码", "code", "symbol"),
+            "name": _quote_value(row, "名称", "name"),
+            "price": _quote_number(_quote_value(row, "最新价", "trade", "price")),
+            "change": _quote_number(_quote_value(row, "涨跌额", "pricechange", "change")),
+            "change_percent": _quote_number(_quote_value(row, "涨跌幅", "changepercent", "change_percent")),
+            "open": _quote_number(_quote_value(row, "今开", "open")),
+            "high": _quote_number(_quote_value(row, "最高", "high")),
+            "low": _quote_number(_quote_value(row, "最低", "low")),
+            "previous_close": _quote_number(_quote_value(row, "昨收", "settlement", "previous_close")),
+            "volume": _quote_number(_quote_value(row, "成交量", "volume")),
+            "amount": _quote_number(_quote_value(row, "成交额", "amount")),
+            "turnover_rate": _quote_number(_quote_value(row, "换手率", "turnoverratio", "turnover_rate")),
+            "market_cap": _quote_number(_quote_value(row, "总市值", "mktcap", "market_cap")),
+            "currency": "CNY",
+            "source": source
+        })
+
+    return {
+        "success": True,
+        "endpoint": endpoint,
+        "data": data,
+        "count": len(data)
+    }
+
+def get_eastmoney_quote_snapshot(*symbols):
+    return _quote_snapshot(
+        "eastmoney_quote_snapshot",
+        "eastmoney",
+        ak.stock_zh_a_spot_em,
+        symbols
+    )
+
+def get_sina_quote_snapshot(*symbols):
+    return _quote_snapshot(
+        "sina_quote_snapshot",
+        "sina",
+        ak.stock_zh_a_spot,
+        symbols
+    )
+
 def get_stock_zh_a_new():
     """Get new A-shares listing"""
     return safe_call(ak.stock_zh_a_new)
@@ -280,6 +359,8 @@ def get_stock_individual_basic_info_us_xq(symbol="AAPL"):
 # ==================== ENDPOINT REGISTRY ====================
 
 ENDPOINTS = {
+    "eastmoney_quote_snapshot": {"func": get_eastmoney_quote_snapshot, "desc": "Normalized A-share quote snapshot (EastMoney)", "category": "Quote Snapshot"},
+    "sina_quote_snapshot": {"func": get_sina_quote_snapshot, "desc": "Normalized A-share quote snapshot (Sina)", "category": "Quote Snapshot"},
     # A-Shares Realtime
     "stock_zh_a_spot_em": {"func": get_stock_zh_a_spot_em, "desc": "A-shares realtime (EastMoney)", "category": "A-Shares Realtime"},
     "stock_sh_a_spot_em": {"func": get_stock_sh_a_spot_em, "desc": "Shanghai A-shares realtime", "category": "A-Shares Realtime"},

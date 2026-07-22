@@ -8,6 +8,7 @@ mod storage;
 mod auth;
 mod mcp;
 mod trading;
+mod quotes;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -21,6 +22,7 @@ use python_runner::runtime::{RuntimeCandidates, resolve_runtime};
 pub struct AppState {
     pub datahub: Arc<datahub::DataHub>,
     pub python_runner: Arc<python_runner::PythonRunner>,
+    pub quote_provider_router: Arc<quotes::AsyncQuoteProviderRouter>,
     pub storage: Arc<storage::StorageManager>,
     pub news_service: Arc<NewsRssService>,
     pub mcp_service: Arc<mcp::McpService>,
@@ -60,6 +62,10 @@ pub fn run() {
                     ("GNEWS_API_KEY".into(), std::env::var("GNEWS_API_KEY").unwrap_or_default()),
                 ],
             ));
+            let akshare_client = quotes::AkshareQuoteBatchClient::new(python_runner.clone());
+            let quote_provider_router = Arc::new(quotes::AsyncQuoteProviderRouter::new(vec![
+                Box::new(quotes::AkshareQuoteProvider::new(akshare_client)),
+            ]));
             let resource_migrations = app
                 .path()
                 .resource_dir()
@@ -119,6 +125,7 @@ pub fn run() {
             app.manage(AppState {
                 datahub: datahub.clone(),
                 python_runner: python_runner.clone(),
+                quote_provider_router,
                 storage: storage.clone(),
                 news_service: news_service.clone(),
                 mcp_service: mcp_service.clone(),

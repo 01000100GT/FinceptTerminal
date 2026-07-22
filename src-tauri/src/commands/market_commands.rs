@@ -4,6 +4,7 @@ use tauri::State;
 use tracing::{debug, info, warn};
 
 use crate::AppState;
+use crate::quotes::{CanonicalSymbol, Quote};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct QuoteData {
@@ -70,6 +71,40 @@ pub async fn get_quotes(
         Err(e) => warn!("get_quotes: Python script failed: {}", e),
     }
 
+    let missing_a_shares = symbols
+        .iter()
+        .filter(|symbol| !results.iter().any(|quote| quote.symbol == **symbol))
+        .filter_map(|symbol| {
+            let canonical = CanonicalSymbol::new(symbol.clone()).ok()?;
+            if matches!(canonical.as_str().rsplit_once('.'), Some((code, "SH" | "SZ")) if code.len() == 6) {
+                Some(canonical)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    if !missing_a_shares.is_empty() {
+        match state.quote_provider_router.get_quotes(&missing_a_shares).await {
+            Ok(quotes) => {
+                for quote in quotes {
+                    let symbol = symbols
+                        .iter()
+                        .find(|requested| CanonicalSymbol::new((*requested).clone()).ok().as_ref() == Some(&quote.symbol))
+                        .cloned()
+                        .unwrap_or_else(|| quote.symbol.to_string());
+                    let quote_data = quote_data_from_quote(&quote, symbol.clone());
+                    let topic = format!("market:quote:{}", symbol);
+                    if let Ok(json) = serde_json::to_value(&quote_data) {
+                        hub.publish(&topic, json);
+                    }
+                    results.push(quote_data);
+                }
+            }
+            Err(error) => warn!("get_quotes: AKShare failed: {}", error),
+        }
+    }
+
     // Fallback to static data for any symbols not returned by Python
     for sym in &symbols {
         if !results.iter().any(|q| q.symbol == *sym) {
@@ -87,6 +122,20 @@ pub async fn get_quotes(
 
     info!("get_quotes: returning {} quotes", results.len());
     Ok(results)
+}
+
+fn quote_data_from_quote(quote: &Quote, symbol: String) -> QuoteData {
+    let volume = quote.volume.filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(0.0);
+    QuoteData {
+        symbol,
+        price: quote.price,
+        change: 0.0,
+        change_percent: 0.0,
+        volume: volume as u64,
+        high: quote.price,
+        low: quote.price,
+        open: quote.price,
+    }
 }
 
 #[tauri::command]
