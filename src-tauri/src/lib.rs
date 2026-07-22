@@ -14,6 +14,7 @@ use tauri::Manager;
 
 use services::market_data_service::MarketDataService;
 use services::news_rss_service::NewsRssService;
+use services::news_python_sources::NewsPythonSource;
 use python_runner::daemon::DaemonClient;
 use python_runner::runtime::{RuntimeCandidates, resolve_runtime};
 
@@ -54,8 +55,9 @@ pub fn run() {
             let python_runner = Arc::new(python_runner::PythonRunner::new(
                 runtime.clone(),
                 vec![
-                    ("ALPHA_VANTAGE_KEY".into(), "demo".into()),
-                    ("POLYGON_KEY".into(), "demo".into()),
+                    ("FINNHUB_KEY".into(), std::env::var("FINNHUB_KEY").unwrap_or_default()),
+                    ("POLYGON_KEY".into(), std::env::var("POLYGON_KEY").unwrap_or_default()),
+                    ("GNEWS_API_KEY".into(), std::env::var("GNEWS_API_KEY").unwrap_or_default()),
                 ],
             ));
             let resource_migrations = app
@@ -83,7 +85,8 @@ pub fn run() {
             datahub.set_policy("news:general", news_policy.clone());
             datahub.set_pattern_policy("news:*", news_policy);
 
-            let news_service = Arc::new(NewsRssService::new(datahub.clone()).with_storage(storage.clone()));
+            let python_source = Arc::new(NewsPythonSource::new(python_runner.clone()));
+            let news_service = Arc::new(NewsRssService::new(datahub.clone()).with_storage(storage.clone()).with_python_source(python_source));
             let mut mcp_service = mcp::McpService::new();
             mcp_service.register_news_tools(news_service.clone(), storage.clone());
             let mcp_service = Arc::new(mcp_service);

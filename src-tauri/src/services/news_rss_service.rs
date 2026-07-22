@@ -14,6 +14,7 @@ use crate::datahub::DataHub;
 use crate::storage::repositories::news_article_repository::{NewsArticleRepository, NewsArticleRepositoryPort};
 use crate::storage::StorageManager;
 use super::news_enrichment;
+use super::news_python_sources::NewsPythonSource;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct NewsArticle {
@@ -73,6 +74,7 @@ const FEEDS: &[FeedSource] = &[
 pub struct NewsRssService {
     datahub: Arc<DataHub>,
     storage: Option<Arc<StorageManager>>,
+    python_source: Option<Arc<NewsPythonSource>>,
     client: Client,
     last_refresh: Mutex<Option<Instant>>,
 }
@@ -94,6 +96,7 @@ impl NewsRssService {
         Self {
             datahub,
             storage: None,
+            python_source: None,
             client: builder.build().unwrap_or_else(|_| Client::new()),
             last_refresh: Mutex::new(None),
         }
@@ -102,6 +105,43 @@ impl NewsRssService {
     pub fn with_storage(mut self, storage: Arc<StorageManager>) -> Self {
         self.storage = Some(storage);
         self
+    }
+
+    pub fn with_python_source(mut self, source: Arc<NewsPythonSource>) -> Self {
+        self.python_source = Some(source);
+        self
+    }
+
+    pub async fn search(&self, query: &str, cutoff: i64, limit: usize) -> Result<Vec<NewsArticle>, String> {
+        let mut articles = if let Some(storage) = &self.storage {
+            let conn = storage.primary.conn.lock().map_err(|e| e.to_string())?;
+            NewsArticleRepository::new(&conn).search_fts(query, cutoff, limit.min(200)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if articles.len() < limit.min(20) {
+            if let Some(source) = &self.python_source {
+                let python_articles = if is_china_query(query) {
+                    source.search_akshare(limit).await
+                } else {
+                    source.search_gnews(query, limit).await
+                };
+                if let Ok(mut fetched) = python_articles {
+                    articles.append(&mut fetched);
+                    let mut seen = HashSet::new();
+                    articles.retain(|article| seen.insert(if article.link.is_empty() { article.headline.to_lowercase() } else { article.link.to_lowercase() }));
+                    articles.sort_by(|left, right| right.sort_ts.cmp(&left.sort_ts));
+                    articles.truncate(limit.min(200));
+                    if let Some(storage) = &self.storage {
+                        if let Ok(conn) = storage.primary.conn.lock() {
+                            let mut repository = NewsArticleRepository::new(&conn);
+                            let _ = repository.upsert_batch(&articles);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(articles)
     }
 
     pub async fn refresh(&self) -> Vec<NewsArticle> {
@@ -214,6 +254,10 @@ impl NewsRssService {
 
         articles
     }
+}
+
+fn is_china_query(query: &str) -> bool {
+    ["A股", "上证", "深证", "港股", "中国", "财经", "央行", "人民币"].iter().any(|keyword| query.contains(keyword))
 }
 
 fn parse_rss(xml: &str, feed_id: &str, source: &str, category: &str, region: &str, tier: i32) -> Vec<NewsArticle> {

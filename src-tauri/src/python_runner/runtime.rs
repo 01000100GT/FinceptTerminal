@@ -9,6 +9,7 @@ pub struct PythonRuntime {
     pub executable: PathBuf,
     /// Absolute path to yfinance_data.py.
     pub script: PathBuf,
+    pub scripts_dir: PathBuf,
 }
 
 #[derive(Debug, Error)]
@@ -17,6 +18,8 @@ pub enum RuntimeError {
     ExecutableNotFound(String),
     #[error("Quote script not found; checked candidates: {0}")]
     ScriptNotFound(String),
+    #[error("Invalid Qt script name: {0}")]
+    InvalidScriptName(String),
 }
 
 /// Candidates provided to the resolver for development and packaged execution.
@@ -58,6 +61,21 @@ impl RuntimeCandidates {
     }
 }
 
+impl PythonRuntime {
+    pub fn qt_script(&self, name: &str) -> Result<PathBuf, RuntimeError> {
+        let path = Path::new(name);
+        if name.is_empty() || path.is_absolute() || path.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+            return Err(RuntimeError::InvalidScriptName(name.to_string()));
+        }
+        let script = self.scripts_dir.join(path);
+        if script.is_file() {
+            Ok(script)
+        } else {
+            Err(RuntimeError::ScriptNotFound(script.display().to_string()))
+        }
+    }
+}
+
 /// Select the first existing candidate from each list and return a resolved runtime.
 pub fn resolve_runtime(candidates: RuntimeCandidates) -> Result<PythonRuntime, RuntimeError> {
     let executable = candidates
@@ -90,7 +108,8 @@ pub fn resolve_runtime(candidates: RuntimeCandidates) -> Result<PythonRuntime, R
             RuntimeError::ScriptNotFound(checked)
         })?;
 
-    Ok(PythonRuntime { executable, script })
+    let scripts_dir = script.parent().unwrap_or(Path::new(".")).to_path_buf();
+    Ok(PythonRuntime { executable, script, scripts_dir })
 }
 
 /// Resolve the development runtime anchored at `CARGO_MANIFEST_DIR`.
@@ -141,6 +160,7 @@ mod tests {
             runtime.script,
             root.join("fincept-qt/scripts/yfinance_data.py")
         );
+        assert_eq!(runtime.qt_script("yfinance_data.py").unwrap(), runtime.script);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -221,6 +241,16 @@ mod tests {
             resolve_runtime(RuntimeCandidates::for_packaged(&resource, &exe_dir)).unwrap_err();
 
         assert!(err.to_string().contains("not found"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_or_missing_qt_script() {
+        let root = temp_dir();
+        let script = make_file(&root, "scripts/yfinance_data.py");
+        let runtime = PythonRuntime { executable: root.join("python"), script: script.clone(), scripts_dir: root.join("scripts") };
+        assert!(runtime.qt_script("../outside.py").is_err());
+        assert!(runtime.qt_script("missing.py").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

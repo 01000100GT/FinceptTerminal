@@ -59,12 +59,10 @@ pub fn get_news(category: Option<String>, time_range: Option<String>, sentiment:
 }
 
 #[tauri::command]
-pub fn search_news(query: String, time_range: Option<String>, limit: Option<usize>, state: State<'_, AppState>) -> Result<Vec<NewsArticle>, String> {
+pub async fn search_news(query: String, time_range: Option<String>, limit: Option<usize>, state: State<'_, AppState>) -> Result<Vec<NewsArticle>, String> {
     if query.trim().is_empty() { return Err("Missing 'query'".to_string()) }
     let cutoff = cutoff_for(time_range.as_deref().unwrap_or("24H"))?;
-    let conn = state.storage.primary.conn.lock().map_err(|e| e.to_string())?;
-    let repo = NewsArticleRepository::new(&*conn);
-    repo.search_fts(query.trim(), cutoff, limit.unwrap_or(50).min(200))
+    state.news_service.search(query.trim(), cutoff, limit.unwrap_or(50).min(200)).await
 }
 
 #[tauri::command]

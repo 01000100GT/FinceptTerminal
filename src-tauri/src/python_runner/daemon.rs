@@ -267,6 +267,7 @@ mod tests {
         let runtime = PythonRuntime {
             executable: std::path::PathBuf::from("venv-numpy2/bin/python3"),
             script: std::path::PathBuf::from("fincept-qt/scripts/yfinance_data.py"),
+            scripts_dir: std::path::PathBuf::from("fincept-qt/scripts"),
         };
         let daemon = DaemonClient::new(runtime);
 

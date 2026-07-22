@@ -22,6 +22,8 @@ pub enum PythonError {
     NonZeroExit(i32, String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Script error: {0}")]
+    Script(String),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -42,11 +44,21 @@ impl PythonRunner {
     }
 
     pub async fn run(&self, args: &[&str], on_line: impl Fn(Value) -> Result<(), ()>) -> Result<String, PythonError> {
+        let script = self.runtime.script.clone();
+        self.run_script_path(&script, args, on_line).await
+    }
+
+    pub async fn run_script(&self, script: &str, args: &[&str], on_line: impl Fn(Value) -> Result<(), ()>) -> Result<String, PythonError> {
+        let script = self.runtime.qt_script(script).map_err(|error| PythonError::Script(error.to_string()))?;
+        self.run_script_path(&script, args, on_line).await
+    }
+
+    async fn run_script_path(&self, script: &std::path::Path, args: &[&str], on_line: impl Fn(Value) -> Result<(), ()>) -> Result<String, PythonError> {
         let _permit = self.pool.acquire().await.expect("semaphore closed");
-        debug!("Running Python script: {:?} with args: {:?}", self.runtime.script, args);
+        debug!("Running Python script: {:?} with args: {:?}", script, args);
 
         let mut cmd = Command::new(&self.runtime.executable);
-        cmd.arg(&self.runtime.script)
+        cmd.arg(script)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -139,6 +151,7 @@ mod tests {
         let runtime = PythonRuntime {
             executable: PathBuf::from("/usr/bin/python3"),
             script: PathBuf::from("script.py"),
+            scripts_dir: PathBuf::from("."),
         };
         let _runner = PythonRunner::new(runtime, vec![]);
         
@@ -155,6 +168,7 @@ mod tests {
         let runtime = PythonRuntime {
             executable: PathBuf::from("nonexistent"),
             script: PathBuf::from("nonexistent.py"),
+            scripts_dir: PathBuf::from("."),
         };
         let runner = PythonRunner::new(runtime, vec![]);
         

@@ -29,7 +29,7 @@
     "active": true,
     "resources": [
       "migrations",
-      "../fincept-qt/scripts/yfinance_data.py"
+      "../fincept-qt/scripts"
     ],
     "targets": "all",
     "icon": [
