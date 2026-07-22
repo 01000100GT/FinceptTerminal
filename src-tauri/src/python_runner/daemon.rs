@@ -270,6 +270,12 @@ mod tests {
         assert_eq!(decoded["payload"]["symbols"][0], "AAPL");
     }
 
+    /// Resolve paths relative to project root (CARGO_MANIFEST_DIR/..)
+    fn repo_root() -> std::path::PathBuf {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest.parent().unwrap().to_path_buf()
+    }
+
     #[tokio::test]
     #[ignore = "requires DAEMON_TEST=1 and yfinance_data.py with --daemon support"]
     async fn test_daemon_batch_quotes() {
@@ -278,10 +284,11 @@ mod tests {
             return;
         }
 
+        let root = repo_root();
         let runtime = PythonRuntime {
-            executable: std::path::PathBuf::from("venv-numpy2/bin/python3"),
-            script: std::path::PathBuf::from("fincept-qt/scripts/yfinance_data.py"),
-            scripts_dir: std::path::PathBuf::from("fincept-qt/scripts"),
+            executable: root.join("venv-numpy2/bin/python3"),
+            script: root.join("fincept-qt/scripts/yfinance_data.py"),
+            scripts_dir: root.join("fincept-qt/scripts"),
         };
         let daemon = DaemonClient::new(runtime);
 
@@ -307,10 +314,11 @@ mod tests {
             return;
         }
 
+        let root = repo_root();
         let runtime = PythonRuntime {
-            executable: std::path::PathBuf::from("venv-numpy2/bin/python3"),
-            script: std::path::PathBuf::from("fincept-qt/scripts/yfinance_data.py"),
-            scripts_dir: std::path::PathBuf::from("fincept-qt/scripts"),
+            executable: root.join("venv-numpy2/bin/python3"),
+            script: root.join("fincept-qt/scripts/yfinance_data.py"),
+            scripts_dir: root.join("fincept-qt/scripts"),
         };
         let daemon = DaemonClient::new(runtime);
 
