@@ -25,30 +25,48 @@ const searchResults = ref<SymbolInfo[]>([])
 const quotes = ref<Quote[]>([])
 const selectedSymbol = ref('^GSPC')
 const loading = ref(false)
-const selectedQuote = useDataHub<Quote>(selectedSymbol)
+const selectedTopic = ref('market:quote:^GSPC')
+const selectedQuote = useDataHub<Quote>(selectedTopic)
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+let requestVersion = 0
+
+function setSelectedSymbol(symbol: string) {
+  selectedSymbol.value = symbol
+  selectedTopic.value = `market:quote:${symbol}`
+}
 
 async function search() {
-  if (!searchQuery.value.trim()) return
+  if (!searchQuery.value.trim()) {
+    searchResults.value = []
+    quotes.value = []
+    return
+  }
+  const version = ++requestVersion
   loading.value = true
   try {
     const results = await invoke<SymbolInfo[]>('search_symbols_info', { query: searchQuery.value })
+    if (version !== requestVersion) return
     searchResults.value = results
 
     if (results.length > 0) {
-      selectedSymbol.value = results[0].symbol
+      setSelectedSymbol(results[0].symbol)
       const symbols = results.map(r => r.symbol)
       const q = await invoke<Quote[]>('get_quotes', { symbols })
+      if (version !== requestVersion) return
       quotes.value = q
+    } else {
+      quotes.value = []
     }
+  } catch {
+    if (version === requestVersion) quotes.value = []
   } finally {
-    loading.value = false
+    if (version === requestVersion) loading.value = false
   }
 }
 
 function selectSymbol(sym: string) {
-  selectedSymbol.value = sym
+  setSelectedSymbol(sym)
   const q = quotes.value.find(q => q.symbol === sym)
   if (q) {
     selectedSymbol.value = q.symbol
@@ -57,11 +75,14 @@ function selectSymbol(sym: string) {
 
 async function refreshQuotes() {
   if (searchResults.value.length === 0) return
+  const version = requestVersion
   const symbols = searchResults.value.map(r => r.symbol)
   try {
     const q = await invoke<Quote[]>('get_quotes', { symbols })
-    quotes.value = q
-  } catch {}
+    if (version === requestVersion) quotes.value = q
+  } catch {
+    if (version === requestVersion) quotes.value = []
+  }
 }
 
 function marketBadge(market: string): string {
@@ -74,10 +95,17 @@ function marketBadge(market: string): string {
 }
 
 onMounted(async () => {
-  // Load default market data
+  const version = requestVersion
   const symbols = ['^GSPC', '^IXIC', '^DJI', '^VIX']
-  quotes.value = await invoke<Quote[]>('get_quotes', { symbols })
-  searchResults.value = symbols.map(s => ({ symbol: s, name: '', market: 'US' }))
+  try {
+    const q = await invoke<Quote[]>('get_quotes', { symbols })
+    if (version === requestVersion) {
+      quotes.value = q
+      searchResults.value = symbols.map(s => ({ symbol: s, name: '', market: 'US' }))
+    }
+  } catch {
+    if (version === requestVersion) quotes.value = []
+  }
 
   refreshTimer = setInterval(refreshQuotes, 30000)
 })

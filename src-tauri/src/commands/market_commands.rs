@@ -48,24 +48,21 @@ pub async fn get_quotes(
     symbols: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<QuoteData>, String> {
-    info!("get_quotes called with {} symbols: {:?}", symbols.len(), symbols);
+    let mut sources: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     let hub = state.datahub.clone();
     let mut results: Vec<QuoteData> = Vec::new();
 
-    // Try Python one-shot first
     let args: Vec<&str> = symbols.iter().map(|s| s.as_str()).collect();
-
     let python_result = state.python_runner.batch_quotes(&args).await;
 
     match &python_result {
         Ok(quotes) => {
-            info!("get_quotes: Python returned {} quotes", quotes.len());
             let mut cache_quotes = Vec::new();
             for json in quotes {
                 if let Ok(quote) = serde_json::from_value::<QuoteData>(json.clone()) {
                     let topic = format!("market:quote:{}", quote.symbol);
                     hub.publish(&topic, json.clone());
-                    debug!("get_quotes: Python published {}", quote.symbol);
+                    sources.insert(quote.symbol.clone(), "yfinance");
                     if let Ok(sym) = CanonicalSymbol::new(&quote.symbol) {
                         cache_quotes.push(Quote {
                             symbol: sym,
@@ -114,17 +111,18 @@ pub async fn get_quotes(
                     if let Ok(json) = serde_json::to_value(&quote_data) {
                         hub.publish(&topic, json);
                     }
+                    sources.insert(symbol.clone(), "akshare");
                     results.push(quote_data);
                 }
             }
-            Err(error) => warn!("get_quotes: AKShare failed: {}", error),
+            Err(error) => warn!("get_quotes: router failed for {:?}: {}", missing_a_shares, error),
         }
     }
 
-    // Fallback to static data for any symbols not returned by Python
     for sym in &symbols {
         if !results.iter().any(|q| q.symbol == *sym) {
             if let Some(q) = FALLBACK_QUOTES.get(sym.as_str()) {
+                sources.insert(sym.clone(), "static");
                 results.push(q.clone());
                 let topic = format!("market:quote:{}", sym);
                 if let Ok(json) = serde_json::to_value(q) {
@@ -136,7 +134,8 @@ pub async fn get_quotes(
         }
     }
 
-    info!("get_quotes: returning {} quotes", results.len());
+    let summary: Vec<String> = symbols.iter().filter_map(|s| sources.get(s).map(|src| format!("{}({src})", s))).collect();
+    info!("get_quotes: returning {} quotes: [{}]", results.len(), summary.join(", "));
     Ok(results)
 }
 
