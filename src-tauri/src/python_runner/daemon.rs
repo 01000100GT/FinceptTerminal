@@ -10,6 +10,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::runtime::PythonRuntime;
+use crate::services::market_snapshot::MarketSnapshot;
 
 #[derive(Error, Debug)]
 pub enum DaemonError {
@@ -240,6 +241,19 @@ impl DaemonClient {
         });
         self.send_and_recv(payload).await
     }
+
+    pub async fn batch_all(&self, symbols: &[&str]) -> Result<MarketSnapshot, DaemonError> {
+        let payload = serde_json::json!({
+            "action": "batch_all",
+            "payload": {
+                "symbols": symbols
+            }
+        });
+        let response = self.send_and_recv(payload).await?;
+        // Daemon wraps in {"ok": true, "result": <data>}
+        let data = response.get("result").unwrap_or(&response);
+        serde_json::from_value(data.clone()).map_err(DaemonError::Json)
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +297,32 @@ mod tests {
                 assert!(first.get("symbol").is_some(), "Each quote should have 'symbol'");
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DAEMON_TEST=1 and yfinance_data.py with --daemon support"]
+    async fn test_daemon_batch_all() {
+        if std::env::var("DAEMON_TEST").unwrap_or_default() != "1" {
+            eprintln!("Skipping daemon integration test (set DAEMON_TEST=1 to run)");
+            return;
+        }
+
+        let runtime = PythonRuntime {
+            executable: std::path::PathBuf::from("venv-numpy2/bin/python3"),
+            script: std::path::PathBuf::from("fincept-qt/scripts/yfinance_data.py"),
+            scripts_dir: std::path::PathBuf::from("fincept-qt/scripts"),
+        };
+        let daemon = DaemonClient::new(runtime);
+
+        daemon.ensure_running().await.expect("Daemon should start");
+        let snapshot = daemon.batch_all(&["AAPL"]).await.expect("batch_all should succeed");
+
+        assert!(!snapshot.quotes.is_empty(), "Should have at least one quote");
+        assert!(!snapshot.histories.is_empty(), "Should have history entries");
+        // sparklines may be empty depending on data availability
+        let first_quote = &snapshot.quotes[0];
+        assert!(first_quote.get("symbol").is_some(), "Quote should have 'symbol'");
+        let price = first_quote.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        assert!(price > 0.0, "Quote price should be positive");
     }
 }

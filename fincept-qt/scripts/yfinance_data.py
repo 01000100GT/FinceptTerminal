@@ -441,6 +441,33 @@ def get_batch_all(payload):
     """
     out = {}
 
+    # Support shorthand {"symbols": [...]} — auto-expand to all three families
+    symbols = payload.get("symbols") or []
+    if symbols:
+        out["quotes"] = get_batch_quotes(symbols)
+        out["sparklines"] = get_batch_sparklines(symbols)
+        histories = []
+        for sym in symbols:
+            try:
+                points = get_historical_period(sym, "6mo", "1d")
+                histories.append({
+                    "symbol": sym,
+                    "period": "6mo",
+                    "interval": "1d",
+                    "points": points if isinstance(points, list) else [],
+                })
+            except Exception as e:
+                histories.append({
+                    "symbol": sym,
+                    "period": "6mo",
+                    "interval": "1d",
+                    "points": [],
+                    "error": str(e),
+                })
+        out["histories"] = histories
+        return out
+
+    # Explicit per-family keys (backward-compatible)
     quote_syms = payload.get("quotes") or []
     if quote_syms:
         out["quotes"] = get_batch_quotes(quote_syms)
