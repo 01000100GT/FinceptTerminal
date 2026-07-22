@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,6 +26,15 @@ fn quote_for(value: &str, price: f64) -> Quote {
     Quote {
         symbol: CanonicalSymbol::new(value).unwrap(),
         price,
+        ..quote()
+    }
+}
+
+fn quote_for_ts(value: &str, price: f64, timestamp: i64) -> Quote {
+    Quote {
+        symbol: CanonicalSymbol::new(value).unwrap(),
+        price,
+        timestamp,
         ..quote()
     }
 }
@@ -330,4 +340,164 @@ fn quote_provider_errors_define_cooldown_categories() {
     assert_eq!(QuoteProviderError::Entitlement("x".into()).cooldown_seconds(), Some(300));
     assert_eq!(QuoteProviderError::Timeout("x".into()).cooldown_seconds(), Some(30));
     assert_eq!(QuoteProviderError::ServiceUnavailable("x".into()).cooldown_seconds(), Some(30));
+}
+
+struct StaticStubFallback {
+    quotes: HashMap<String, Quote>,
+}
+
+impl StaticQuoteFallback for StaticStubFallback {
+    fn get_quote(&self, symbol: &CanonicalSymbol) -> Option<Quote> {
+        self.quotes.get(symbol.as_str()).cloned()
+    }
+}
+
+#[tokio::test]
+async fn async_router_falls_back_to_fresh_cache() {
+    let cache = Arc::new(QuoteCache::new(30));
+    let cached = quote_for_ts("AAPL", 105.0, 95);
+    cache.store(&[cached.clone()]);
+
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Err(QuoteProviderError::ProviderUnavailable("offline".into())),
+            }),
+        ],
+        Arc::new(FixedClock(100)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        Some(cache),
+        None,
+    );
+
+    let result = router.get_quotes(&[CanonicalSymbol::new("AAPL").unwrap()]).await.unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].price, 105.0);
+}
+
+#[tokio::test]
+async fn async_router_falls_back_to_stale_cache_when_fresh_expired() {
+    let cache = QuoteCache {
+        entries: Mutex::new(HashMap::new()),
+        fresh_ttl_secs: 30,
+        clock: Arc::new(FixedClock(500)),
+    };
+    let cache = Arc::new(cache);
+    let stale_q = quote_for("AAPL", 105.0);
+    cache.store(&[stale_q.clone()]);
+
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Err(QuoteProviderError::ProviderUnavailable("offline".into())),
+            }),
+        ],
+        Arc::new(FixedClock(500)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        Some(cache),
+        None,
+    );
+
+    let result = router.get_quotes(&[CanonicalSymbol::new("AAPL").unwrap()]).await.unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].price, 105.0);
+}
+
+#[tokio::test]
+async fn async_router_falls_back_to_static_fallback() {
+    let mut fallback_quotes = HashMap::new();
+    fallback_quotes.insert("AAPL".to_string(), quote_for("AAPL", 110.0));
+
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Err(QuoteProviderError::ProviderUnavailable("offline".into())),
+            }),
+        ],
+        Arc::new(FixedClock(100)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        None,
+        Some(Arc::new(StaticStubFallback { quotes: fallback_quotes })),
+    );
+
+    let result = router.get_quotes(&[CanonicalSymbol::new("AAPL").unwrap()]).await.unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].price, 110.0);
+}
+
+#[tokio::test]
+async fn async_router_returns_all_providers_failed_without_cache_or_fallback() {
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Err(QuoteProviderError::ProviderUnavailable("offline".into())),
+            }),
+        ],
+        Arc::new(FixedClock(100)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        None,
+        None,
+    );
+
+    let result = router.get_quotes(&[CanonicalSymbol::new("AAPL").unwrap()]).await;
+    assert_eq!(result, Err(QuoteProviderError::AllProvidersFailed));
+}
+
+#[tokio::test]
+async fn async_router_prefers_live_provider_over_cache() {
+    let cache = Arc::new(QuoteCache::new(30));
+    let cached = quote_for("AAPL", 105.0);
+    cache.store(&[cached]);
+
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Ok(vec![quote_for("AAPL", 150.0)]),
+            }),
+        ],
+        Arc::new(FixedClock(100)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        Some(cache),
+        None,
+    );
+
+    let result = router.get_quotes(&[CanonicalSymbol::new("AAPL").unwrap()]).await.unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].price, 150.0);
+}
+
+#[tokio::test]
+async fn async_router_mixes_provider_and_cache() {
+    let cache = Arc::new(QuoteCache::new(30));
+    let cached = quote_for("AAPL", 105.0);
+    cache.store(&[cached]);
+
+    let router = AsyncQuoteProviderRouter::with_cache_and_fallback(
+        vec![
+            Box::new(AsyncStubProvider {
+                name: "python",
+                result: Ok(vec![quote_for("MSFT", 200.0)]),
+            }),
+        ],
+        Arc::new(FixedClock(100)),
+        Arc::new(InMemoryProviderCooldown::default()),
+        Some(cache),
+        None,
+    );
+
+    let symbols = vec![
+        CanonicalSymbol::new("AAPL").unwrap(),
+        CanonicalSymbol::new("MSFT").unwrap(),
+    ];
+    let result = router.get_quotes(&symbols).await.unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].price, 105.0);
+    assert_eq!(result[1].price, 200.0);
+    assert_eq!(result[0].symbol.as_str(), "AAPL");
+    assert_eq!(result[1].symbol.as_str(), "MSFT");
 }

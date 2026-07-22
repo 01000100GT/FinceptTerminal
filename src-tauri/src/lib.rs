@@ -62,10 +62,20 @@ pub fn run() {
                     ("GNEWS_API_KEY".into(), std::env::var("GNEWS_API_KEY").unwrap_or_default()),
                 ],
             ));
+            let daemon = Arc::new(DaemonClient::new(runtime.clone()));
             let akshare_client = quotes::AkshareQuoteBatchClient::new(python_runner.clone());
-            let quote_provider_router = Arc::new(quotes::AsyncQuoteProviderRouter::new(vec![
-                Box::new(quotes::AkshareQuoteProvider::new(akshare_client)),
-            ]));
+            let quote_cache = Arc::new(quotes::QuoteCache::new(30));
+            let daemon_quote_provider = Box::new(services::daemon_quote_provider::DaemonQuoteProvider::new(daemon.clone()));
+            let quote_provider_router = Arc::new(quotes::AsyncQuoteProviderRouter::with_cache_and_fallback(
+                vec![
+                    Box::new(quotes::AkshareQuoteProvider::new(akshare_client)),
+                    daemon_quote_provider,
+                ],
+                Arc::new(quotes::SystemClock),
+                Arc::new(quotes::InMemoryProviderCooldown::default()),
+                Some(quote_cache),
+                None,
+            ));
             let resource_migrations = app
                 .path()
                 .resource_dir()
@@ -111,9 +121,8 @@ pub fn run() {
                 }
             });
 
-            // Initialize yfinance daemon and MarketDataService
-            let daemon = Arc::new(DaemonClient::new(runtime.clone()));
-            let market_service = Arc::new(MarketDataService::new(datahub.clone(), daemon.clone()));
+            // Initialize MarketDataService
+            let market_service = Arc::new(MarketDataService::new(datahub.clone(), daemon.clone(), quote_provider_router.clone()));
             let hub = datahub.clone();
             let ms = market_service.clone();
             tauri::async_runtime::spawn(async move {

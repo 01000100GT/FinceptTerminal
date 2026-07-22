@@ -33,6 +33,7 @@ lazy_static::lazy_static! {
         m.insert("GOOGL", QuoteData { symbol: "GOOGL".into(), price: 165.30, change: 0.80, change_percent: 0.49, volume: 18_900_000, high: 166.20, low: 164.50, open: 164.50 });
         m.insert("META", QuoteData { symbol: "META".into(), price: 485.60, change: 6.30, change_percent: 1.31, volume: 15_400_000, high: 488.00, low: 480.00, open: 479.30 });
         m.insert("600036.SS", QuoteData { symbol: "600036.SS".into(), price: 32.15, change: 0.45, change_percent: 1.42, volume: 78_500_000, high: 32.40, low: 31.80, open: 31.70 });
+        m.insert("601166.SS", QuoteData { symbol: "601166.SS".into(), price: 17.96, change: 0.18, change_percent: 1.01, volume: 52_300_000, high: 18.10, low: 17.85, open: 17.78 });
         m.insert("000001.SZ", QuoteData { symbol: "000001.SZ".into(), price: 10.88, change: 0.12, change_percent: 1.12, volume: 45_200_000, high: 10.95, low: 10.78, open: 10.76 });
         m.insert("0700.HK", QuoteData { symbol: "0700.HK".into(), price: 380.00, change: 5.50, change_percent: 1.47, volume: 22_100_000, high: 382.00, low: 375.50, open: 374.50 });
         m.insert("9988.HK", QuoteData { symbol: "9988.HK".into(), price: 78.50, change: -0.60, change_percent: -0.76, volume: 35_800_000, high: 79.50, low: 78.00, open: 79.10 });
@@ -59,14 +60,28 @@ pub async fn get_quotes(
     match &python_result {
         Ok(quotes) => {
             info!("get_quotes: Python returned {} quotes", quotes.len());
+            let mut cache_quotes = Vec::new();
             for json in quotes {
                 if let Ok(quote) = serde_json::from_value::<QuoteData>(json.clone()) {
                     let topic = format!("market:quote:{}", quote.symbol);
                     hub.publish(&topic, json.clone());
                     debug!("get_quotes: Python published {}", quote.symbol);
+                    if let Ok(sym) = CanonicalSymbol::new(&quote.symbol) {
+                        cache_quotes.push(Quote {
+                            symbol: sym,
+                            market: crate::quotes::Market::Other("unknown".into()),
+                            asset_type: crate::quotes::AssetType::Other("unknown".into()),
+                            price: quote.price,
+                            bid: None,
+                            ask: None,
+                            volume: Some(quote.volume as f64),
+                            timestamp: chrono::Utc::now().timestamp(),
+                        });
+                    }
                     results.push(quote);
                 }
             }
+            state.quote_provider_router.cache_quotes(&cache_quotes);
         }
         Err(e) => warn!("get_quotes: Python script failed: {}", e),
     }
@@ -87,6 +102,7 @@ pub async fn get_quotes(
     if !missing_a_shares.is_empty() {
         match state.quote_provider_router.get_quotes(&missing_a_shares).await {
             Ok(quotes) => {
+                state.quote_provider_router.cache_quotes(&quotes);
                 for quote in quotes {
                     let symbol = symbols
                         .iter()
@@ -342,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_fallback_has_major_stocks() {
-        for sym in &["AAPL", "TSLA", "NVDA", "MSFT", "0700.HK", "600036.SS"] {
+        for sym in &["AAPL", "TSLA", "NVDA", "MSFT", "0700.HK", "600036.SS", "601166.SS"] {
             assert!(FALLBACK_QUOTES.contains_key(*sym), "Missing fallback for {}", sym);
         }
     }
