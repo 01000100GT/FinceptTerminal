@@ -1,5 +1,6 @@
 use tauri::State;
 
+use crate::services::news_analyzer::NewsAnalysis;
 use crate::services::news_rss_service::NewsArticle;
 use crate::storage::repositories::news_article_repository::{NewsArticleRepository, NewsArticleRepositoryPort};
 use crate::AppState;
@@ -96,6 +97,11 @@ pub fn get_news_status(state: State<'_, AppState>) -> Result<serde_json::Value, 
 #[tauri::command]
 pub async fn refresh_news(state: State<'_, AppState>) -> Result<Vec<NewsArticle>, String> {
     Ok(state.news_service.refresh().await)
+}
+
+#[tauri::command]
+pub async fn analyze_news_article(headline: String, summary: String, link: String, state: State<'_, AppState>) -> Result<NewsAnalysis, String> {
+    state.news_analyzer.analyze(&headline, &summary, &link).await
 }
 
 #[cfg(test)]

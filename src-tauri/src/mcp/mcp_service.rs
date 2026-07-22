@@ -44,6 +44,10 @@ impl McpService {
         super::tools::news_tools::register_news_tools(&mut self.dispatcher, service, storage);
     }
 
+    pub fn register_news_analyzer_tool(&mut self, analyzer: std::sync::Arc<dyn crate::services::news_analyzer::NewsAnalyzer>) {
+        super::tools::news_tools::register_news_analyzer_tool(&mut self.dispatcher, analyzer);
+    }
+
     pub async fn handle_request(&self, request: McpRequest) -> McpResponse {
         match request.method.as_str() {
             "tools/list" => self.handle_tools_list(request.id),

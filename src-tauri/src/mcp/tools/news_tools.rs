@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::mcp::tool_dispatcher::ToolDispatcher;
+use crate::services::news_analyzer::NewsAnalyzer;
 use crate::services::news_rss_service::{NewsArticle, NewsRssService};
 use crate::storage::repositories::news_article_repository::{NewsArticleRepository, NewsArticleRepositoryPort};
 use crate::storage::StorageManager;
@@ -10,11 +11,17 @@ use crate::storage::StorageManager;
 pub struct NewsToolContext {
     service: Arc<NewsRssService>,
     storage: Arc<StorageManager>,
+    analyzer: Option<Arc<dyn NewsAnalyzer>>,
 }
 
 impl NewsToolContext {
     pub fn new(service: Arc<NewsRssService>, storage: Arc<StorageManager>) -> Self {
-        Self { service, storage }
+        Self { service, storage, analyzer: None }
+    }
+
+    pub fn with_analyzer(mut self, analyzer: Arc<dyn NewsAnalyzer>) -> Self {
+        self.analyzer = Some(analyzer);
+        self
     }
 
     fn recent(&self, limit: usize) -> Result<Vec<NewsArticle>, String> {
@@ -86,11 +93,35 @@ pub fn register_news_tools(dispatcher: &mut ToolDispatcher, service: Arc<NewsRss
         Box::pin(async move { Ok(json!({"articles": service.refresh().await})) })
     }));
 
-    for (name, description) in [("get_news_summary", "Summarize recent news"), ("get_news_sources", "List active news sources"), ("analyze_news_article", "Analyze one news article")] {
+    for (name, description) in [("get_news_summary", "Summarize recent news"), ("get_news_sources", "List active news sources")] {
         dispatcher.register_tool(name, description, json!({"type":"object"}), Some("news".into()), false, Arc::new(|_args| {
             Box::pin(async { Err("News tool is not available yet".into()) })
         }));
     }
+}
+
+pub fn register_news_analyzer_tool(dispatcher: &mut ToolDispatcher, analyzer: Arc<dyn NewsAnalyzer>) {
+    let analyzer = analyzer.clone();
+    dispatcher.register_tool(
+        "analyze_news_article",
+        "Analyze a single news article with AI sentiment analysis",
+        json!({"type":"object","properties":{"headline":{"type":"string"},"summary":{"type":"string"},"link":{"type":"string"}},"required":["headline","summary","link"]}),
+        Some("news".into()),
+        false,
+        Arc::new(move |args| {
+            let analyzer = analyzer.clone();
+            let headline = args.get("headline").and_then(Value::as_str).unwrap_or("").to_string();
+            let summary = args.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+            let link = args.get("link").and_then(Value::as_str).unwrap_or("").to_string();
+            Box::pin(async move {
+                if headline.is_empty() {
+                    return Err("Missing required 'headline'".into());
+                }
+                let result = analyzer.analyze(&headline, &summary, &link).await?;
+                Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+            })
+        }),
+    );
 }
 
 #[cfg(test)]

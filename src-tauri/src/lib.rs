@@ -16,6 +16,7 @@ use tauri::Manager;
 use services::market_data_service::MarketDataService;
 use services::news_rss_service::NewsRssService;
 use services::news_python_sources::NewsPythonSource;
+use services::news_analyzer::{NewsAnalyzer, PythonNewsAnalyzer};
 use python_runner::daemon::DaemonClient;
 use python_runner::runtime::{RuntimeCandidates, resolve_runtime};
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub storage: Arc<storage::StorageManager>,
     pub news_service: Arc<NewsRssService>,
     pub mcp_service: Arc<mcp::McpService>,
+    pub news_analyzer: Arc<dyn NewsAnalyzer>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -103,8 +105,10 @@ pub fn run() {
 
             let python_source = Arc::new(NewsPythonSource::new(python_runner.clone()));
             let news_service = Arc::new(NewsRssService::new(datahub.clone()).with_storage(storage.clone()).with_python_source(python_source));
+            let news_analyzer: Arc<dyn NewsAnalyzer> = Arc::new(PythonNewsAnalyzer::new(python_runner.clone()));
             let mut mcp_service = mcp::McpService::new();
             mcp_service.register_news_tools(news_service.clone(), storage.clone());
+            mcp_service.register_news_analyzer_tool(news_analyzer.clone());
             let mcp_service = Arc::new(mcp_service);
             let ns = news_service.clone();
             tauri::async_runtime::spawn(async move {
@@ -138,6 +142,7 @@ pub fn run() {
                 storage: storage.clone(),
                 news_service: news_service.clone(),
                 mcp_service: mcp_service.clone(),
+                news_analyzer,
             });
 
             Ok(())
@@ -163,6 +168,7 @@ pub fn run() {
             commands::news_commands::get_top_news,
             commands::news_commands::search_news,
             commands::news_commands::get_news_status,
+            commands::news_commands::analyze_news_article,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fincept Terminal");
