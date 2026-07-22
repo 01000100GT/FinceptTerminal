@@ -40,10 +40,14 @@ impl McpService {
         }
     }
 
-    pub fn handle_request(&self, request: McpRequest) -> McpResponse {
+    pub fn register_news_tools(&mut self, service: std::sync::Arc<crate::services::news_rss_service::NewsRssService>, storage: std::sync::Arc<crate::storage::StorageManager>) {
+        super::tools::news_tools::register_news_tools(&mut self.dispatcher, service, storage);
+    }
+
+    pub async fn handle_request(&self, request: McpRequest) -> McpResponse {
         match request.method.as_str() {
             "tools/list" => self.handle_tools_list(request.id),
-            "tools/call" => self.handle_tools_call(request.id, request.params),
+            "tools/call" => self.handle_tools_call(request.id, request.params).await,
             "ping" => McpResponse {
                 jsonrpc: "2.0".into(),
                 id: request.id,
@@ -73,7 +77,7 @@ impl McpService {
         }
     }
 
-    fn handle_tools_call(&self, id: u64, params: Option<Value>) -> McpResponse {
+    async fn handle_tools_call(&self, id: u64, params: Option<Value>) -> McpResponse {
         let params = match params {
             Some(p) => p,
             None => {
@@ -93,11 +97,11 @@ impl McpService {
         let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
 
-        match self.dispatcher.call_tool(name, args) {
+        match self.dispatcher.call_tool(name, args).await {
             Ok(result) => McpResponse {
                 jsonrpc: "2.0".into(),
                 id,
-                result: Some(serde_json::json!({ "content": [{ "type": "text", "text": result }] })),
+                result: Some(serde_json::json!({ "content": [{ "type": "text", "text": serde_json::to_string(&result).unwrap_or_default() }] })),
                 error: None,
             },
             Err(e) => McpResponse {
@@ -111,5 +115,40 @@ impl McpService {
                 }),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn async_tool_call_returns_structured_json_text() {
+        let service = McpService::new();
+        let response = service.handle_request(McpRequest {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({"name": "get_market_quote", "arguments": {"symbol": "AAPL"}})),
+        }).await;
+        let text = response.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("AAPL"));
+        assert!(serde_json::from_str::<Value>(&text).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tools_list_contains_metadata() {
+        let service = McpService::new();
+        let response = service.handle_request(McpRequest { jsonrpc: "2.0".into(), id: 1, method: "tools/list".into(), params: None }).await;
+        let tool = &response.result.unwrap()["tools"][0];
+        assert!(tool.get("category").is_some());
+        assert!(tool.get("is_destructive").is_some());
+    }
+
+    #[tokio::test]
+    async fn missing_tool_params_returns_invalid_params() {
+        let service = McpService::new();
+        let response = service.handle_request(McpRequest { jsonrpc: "2.0".into(), id: 1, method: "tools/call".into(), params: None }).await;
+        assert_eq!(response.error.unwrap().code, -32602);
     }
 }

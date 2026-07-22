@@ -22,6 +22,7 @@ pub struct AppState {
     pub python_runner: Arc<python_runner::PythonRunner>,
     pub storage: Arc<storage::StorageManager>,
     pub news_service: Arc<NewsRssService>,
+    pub mcp_service: Arc<mcp::McpService>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -83,6 +84,9 @@ pub fn run() {
             datahub.set_pattern_policy("news:*", news_policy);
 
             let news_service = Arc::new(NewsRssService::new(datahub.clone()).with_storage(storage.clone()));
+            let mut mcp_service = mcp::McpService::new();
+            mcp_service.register_news_tools(news_service.clone(), storage.clone());
+            let mcp_service = Arc::new(mcp_service);
             let ns = news_service.clone();
             tauri::async_runtime::spawn(async move {
                 ns.refresh().await;
@@ -114,6 +118,7 @@ pub fn run() {
                 python_runner: python_runner.clone(),
                 storage: storage.clone(),
                 news_service: news_service.clone(),
+                mcp_service: mcp_service.clone(),
             });
 
             Ok(())

@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,9 +11,11 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub category: Option<String>,
+    pub is_destructive: bool,
 }
 
-type ToolFn = fn(&Value) -> Result<String, String>;
+pub type ToolFn = Arc<dyn Fn(&Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
 
 pub struct ToolDispatcher {
     tools: HashMap<String, ToolEntry>,
@@ -41,10 +46,11 @@ impl ToolDispatcher {
                 },
                 "required": ["symbol"]
             }),
-            |params| {
-                let symbol = params.get("symbol").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
-                Ok(format!("Quote for {}: $210.30 (+0.32%)", symbol))
-            },
+            Some("market".into()), false,
+            Arc::new(|params| {
+                let symbol = params.get("symbol").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
+                Box::pin(async move { Ok(serde_json::json!({"text": format!("Quote for {}: $210.30 (+0.32%)", symbol)})) })
+            }),
         );
 
         self.register_tool(
@@ -57,8 +63,9 @@ impl ToolDispatcher {
                 },
                 "required": ["query"]
             }),
-            |params| {
-                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            Some("market".into()), false,
+            Arc::new(|params| {
+                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let results = match query.to_uppercase().as_str() {
                     "AAPL" | "A" => "AAPL, AMZN, AMD, ADBE",
                     "TSLA" | "T" => "TSLA, TSM",
@@ -67,8 +74,9 @@ impl ToolDispatcher {
                     "NVDA" | "N" => "NVDA, NFLX",
                     _ => "No results found",
                 };
-                Ok(format!("Results: {}", results))
-            },
+                let results = results.to_string();
+                Box::pin(async move { Ok(serde_json::json!({"text": format!("Results: {}", results)})) })
+            }),
         );
 
         self.register_tool(
@@ -79,9 +87,8 @@ impl ToolDispatcher {
                 "properties": {},
                 "required": []
             }),
-            |_params| {
-                Ok("Portfolio: AAPL +$2,980 (16.5%), TSLA +$790 (6.3%), NVDA +$2,265 (31.7%), MSFT +$1,530 (6.7%)".into())
-            },
+            Some("portfolio".into()), false,
+            Arc::new(|_params| Box::pin(async { Ok(serde_json::json!({"text": "Portfolio: AAPL +$2,980 (16.5%), TSLA +$790 (6.3%), NVDA +$2,265 (31.7%), MSFT +$1,530 (6.7%)"})) })),
         );
 
         self.register_tool(
@@ -94,9 +101,8 @@ impl ToolDispatcher {
                 },
                 "required": []
             }),
-            |_params| {
-                Ok("1. Fed Holds Rates Steady\n2. Apple Reports Record Q3\n3. Tesla Deliveries Beat Estimates\n4. NVIDIA Announces New AI Chip\n5. Bitcoin Breaks $100K".into())
-            },
+            Some("news".into()), false,
+            Arc::new(|_params| Box::pin(async { Ok(serde_json::json!({"text": "1. Fed Holds Rates Steady\n2. Apple Reports Record Q3\n3. Tesla Deliveries Beat Estimates\n4. NVIDIA Announces New AI Chip\n5. Bitcoin Breaks $100K"})) })),
         );
     }
 
@@ -105,6 +111,8 @@ impl ToolDispatcher {
         name: &str,
         description: &str,
         input_schema: Value,
+        category: Option<String>,
+        is_destructive: bool,
         handler: ToolFn,
     ) {
         self.tools.insert(
@@ -114,6 +122,8 @@ impl ToolDispatcher {
                     name: name.to_string(),
                     description: description.to_string(),
                     input_schema,
+                    category,
+                    is_destructive,
                 },
                 handler,
             },
@@ -127,9 +137,9 @@ impl ToolDispatcher {
             .collect()
     }
 
-    pub fn call_tool(&self, name: &str, args: Value) -> Result<String, String> {
+    pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value, String> {
         match self.tools.get(name) {
-            Some(entry) => (entry.handler)(&args),
+            Some(entry) => (entry.handler)(&args).await,
             None => Err(format!("Tool not found: {}", name)),
         }
     }
